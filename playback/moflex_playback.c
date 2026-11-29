@@ -7542,7 +7542,12 @@ static MoflexResult moflex_play_(const char *path) {
     if (f) {
         MfxDemux *m = (MfxDemux *)malloc(sizeof *m);
         if (m) {
-            if (mfx_open_auto(m, f, path) == 0) { is3d = mfx_detect_stereo(m); mfx_close(m); }
+            /* A SUPER MOFLEX: look at its blocks only. The whole-file open finds the length by
+             * scanning back from the end for the last block -- through the trailer's extra audio
+             * and subtitles, up to 64 MB of them: minutes from a Big Top on a network drive. */
+            trailer_probe(f);
+            int po = g_tra.present ? mfx_open_window(m, f, 0, g_tra.payload_off) : mfx_open_auto(m, f, path);
+            if (po == 0) { is3d = mfx_detect_stereo(m); mfx_close(m); }
             free(m);
         }
         fclose(f);

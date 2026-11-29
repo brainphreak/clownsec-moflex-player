@@ -541,7 +541,22 @@ static void msg_screen_nowait(const char *title, const char *body) {
     ui_vgrad_round(0, 0, UI_W, UI_H, 0, TH_BG1, UI_BG);
     ui_text_center_fit(UI_W / 2, 14, 2, UI_NEON, title, UI_W - 16);   /* long names (Plex libraries) shrink to fit */
     ui_fill_round(28, 42, UI_W - 56, 2, 1, UI_NEON);
-    ui_text_fit(UI_W / 2, 110, 1, UI_INK, body, UI_W - 16);
+    /* one line per '\n' (a blank line is a half-height gap), the block centred on the screen */
+    char ln[12][96]; int n = 0;
+    for (const char *p = body; n < 12; n++) {
+        const char *e = strchr(p, '\n'); size_t L = e ? (size_t)(e - p) : strlen(p);
+        if (L >= sizeof ln[0]) L = sizeof ln[0] - 1;
+        memcpy(ln[n], p, L); ln[n][L] = 0;
+        if (!e) { n++; break; }
+        p = e + 1;
+    }
+    int h = 0;
+    for (int i = 0; i < n; i++) h += ln[i][0] ? 14 : 7;
+    int y = 118 - h / 2;
+    for (int i = 0; i < n; i++) {
+        if (ln[i][0]) { ui_text_fit(UI_W / 2, y, 1, UI_INK, ln[i], UI_W - 16); y += 14; }
+        else y += 7;
+    }
     ui_present();
     gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank();
 }
