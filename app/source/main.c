@@ -4712,6 +4712,11 @@ static int self_update_(void) {
             return 0;
         }
     }
+    /* read latest.txt again: the startup check may be hours old, and a build published since
+     * then replaced the file at the same URL -- its download then failed the OLD build's MD5
+     * every time ("The download was damaged") until the app was restarted */
+    upd_screen("CHECKING", "Clownsec Player", -1);
+    if (s_dtw_exit) { int t = s_upd_tries; s_upd_tries = 1; update_check(); s_upd_tries = t; }
     char url[256];
     const char *tmp = hbl ? UPD_3DSX_TMP : UPD_CIA_TMP;
     mkdir("sdmc:/moflex_player", 0777);
