@@ -2048,12 +2048,15 @@ static void catalog_browse(const Source *src) {
     if (!got) {
         msg_screen("DOWNLOAD", "Fetch failed.\nIs Wi-Fi on? Is the URL right?"); return;
     }
-    int cap = 4096;
-    CatEntry *cat = (CatEntry *)malloc(sizeof(CatEntry) * cap);
-    int nc = cat ? catalog_parse(json, src->kind, src->dl_base, src->art_base, cat, cap) : 0;
+    /* a table sized to this catalog: a fixed 4096 entries was ~10 MB in one piece, which a heap
+     * broken up by streaming often can't give -- and that failure said "No movies found" */
+    CatEntry *cat = NULL;
+    int nc = catalog_parse_alloc(json, src->kind, src->dl_base, src->art_base, &cat);
     free(json);
     if (nc <= 0) {
-        msg_screen("DOWNLOAD", "No movies found here.\nThe URL must be a catalog.json file\n(Clownsec/Zackk format), not a web page.");
+        msg_screen("DOWNLOAD", nc == CAT_ERR_MEMORY ? "Not enough memory for this catalog.\nRestart the app and try again."
+                             : nc == CAT_ERR_FORMAT ? "Could not read this catalog.\nIt must be a catalog.json file\n(Clownsec/Zackk format), not a web page.\nIf it is, restart the app and try again."
+                             : "No movies found in this catalog.");
         free(cat); return;
     }
     gfxSet3D(false);   /* top screen becomes a 2D info panel while browsing */
@@ -4221,9 +4224,9 @@ static int scrape_one_stem(const char *moviepath, const char *name_hint) {
     if (trailer_import_movieinfo(moviepath)) return 3;   /* imported from the file's own trailer */
     load_sources();
     char lstem[192]; local_stem(moviepath, lstem, sizeof lstem);
-    int cap = 2048; CatEntry *cat = (CatEntry *)malloc(sizeof(CatEntry) * cap);
     u16 *pb = (u16 *)malloc((size_t)POSTER_W * POSTER_H * sizeof(u16));
-    if (!cat) { free(pb); return -2; }
+    if (!pb) return -2;
+    CatEntry *cat = NULL;
     int found = 0, fetched = 0;
     for (int s = 0; s < nsources && !found; s++) {
         printf("\x1b[2J\x1b[H=== GET INFO ===\n\nChecking %.28s ...\n", sources[s].name);
@@ -4231,8 +4234,10 @@ static int scrape_one_stem(const char *moviepath, const char *name_hint) {
         char *json = NULL; size_t len = 0;
         if (!download_to_mem(sources[s].url, &json, &len, 32 * 1024 * 1024)) continue;
         fetched = 1;
-        int nc = catalog_parse(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, cat, cap);
+        free(cat); cat = NULL;
+        int nc = catalog_parse_alloc(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, &cat);
         free(json);
+        if (nc < 0) nc = 0;
         int i = scr_find(moviepath, lstem, name_hint, cat, nc);
         if (i >= 0) {
             int poster_ok = fetch_poster(&cat[i], pb);
@@ -4252,7 +4257,7 @@ static int scrape_one(const char *moviepath) { return scrape_one_stem(moviepath,
  * already have art + description). Each catalog is fetched only once. */
 static void scrape_folder(void) {
     load_sources();
-    int cap = 2048; CatEntry *cat = (CatEntry *)malloc(sizeof(CatEntry) * cap);
+    CatEntry *cat = NULL;
     u16 *pb = (u16 *)malloc((size_t)POSTER_W * POSTER_H * sizeof(u16));
     static char done[MAXE];
     int todo = 0;
@@ -4264,7 +4269,7 @@ static void scrape_folder(void) {
         }
     }
     int got = 0;
-    if (!cat || todo == 0) {
+    if (!pb || todo == 0) {
         msg_screen("GET INFO", todo == 0 ? "Every movie here already has info." : "Out of memory.");
         free(pb); free(cat); return;
     }
@@ -4275,8 +4280,10 @@ static void scrape_folder(void) {
         gfxFlushBuffers(); gfxSwapBuffers();
         char *json = NULL; size_t len = 0;
         if (!download_to_mem(sources[s].url, &json, &len, 32 * 1024 * 1024)) continue;
-        int nc = catalog_parse(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, cat, cap);
+        free(cat); cat = NULL;
+        int nc = catalog_parse_alloc(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, &cat);
         free(json);
+        if (nc < 0) nc = 0;
         int scanned = 0;
         for (int i = 0; i < nentries && got < todo; i++) {
             if (done[i]) continue;
@@ -4353,7 +4360,7 @@ static void lib_scrape_missing(int *idx, int ni) {
         return;
     }
     load_sources();
-    int cap = 2048; CatEntry *cat = (CatEntry *)malloc(sizeof(CatEntry) * cap);
+    CatEntry *cat = NULL;
     u16 *pb = (u16 *)malloc((size_t)POSTER_W * POSTER_H * sizeof(u16));
     static char done[LIB_MAX];
     int todo = 0;
@@ -4362,7 +4369,7 @@ static void lib_scrape_missing(int *idx, int ni) {
         if (!done[i] && trailer_import_movieinfo(g_lib[idx[i]].url)) { done[i] = 1; lib_refresh_entry(idx[i]); }
         if (!done[i]) todo++;
     }
-    if (!cat || todo == 0) {
+    if (!pb || todo == 0) {
         msg_screen("GET INFO", todo == 0 ? "Every movie here already has info." : "Out of memory.");
         free(pb); free(cat); return;
     }
@@ -4373,8 +4380,10 @@ static void lib_scrape_missing(int *idx, int ni) {
         gfxFlushBuffers(); gfxSwapBuffers();
         char *json = NULL; size_t len = 0;
         if (!download_to_mem(sources[s].url, &json, &len, 32 * 1024 * 1024)) continue;
-        int nc = catalog_parse(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, cat, cap);
+        free(cat); cat = NULL;
+        int nc = catalog_parse_alloc(json, sources[s].kind, sources[s].dl_base, sources[s].art_base, &cat);
         free(json);
+        if (nc < 0) nc = 0;
         int scanned = 0;
         for (int i = 0; i < ni && got < todo; i++) {
             if (done[i]) continue;

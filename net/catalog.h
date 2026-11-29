@@ -33,5 +33,11 @@ typedef struct {
  * art_base  = artwork base URL. Returns entry count. */
 int catalog_parse(const char *text, int kind, const char *dl_base, const char *art_base,
                   CatEntry *out, int max);
+/* Same, into a table sized to the catalog (free() it). Returns the entry count, 0 = none,
+ * CAT_ERR_FORMAT = not a catalog (or the parse ran out of memory), CAT_ERR_MEMORY = no room. */
+#define CAT_ERR_FORMAT (-1)
+#define CAT_ERR_MEMORY (-2)
+int catalog_parse_alloc(const char *text, int kind, const char *dl_base, const char *art_base,
+                        CatEntry **out);
 
 #endif

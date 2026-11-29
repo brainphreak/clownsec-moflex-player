@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "catalog.h"
 #include "cJSON.h"
 #include <stdio.h>
@@ -177,10 +178,8 @@ static int zackk_add(CatEntry *e, cJSON *fobj, cJSON *meta, const char *dispname
     return 1;
 }
 
-int catalog_parse(const char *text, int kind, const char *dl_base, const char *art_base,
-                  CatEntry *out, int max) {
-    cJSON *root = cJSON_Parse(text);
-    if (!root) return 0;
+static int parse_root(cJSON *root, int kind, const char *dl_base, const char *art_base,
+                      CatEntry *out, int max) {
     int n = 0;
     char enc[CAT_URLLEN];
 
@@ -287,7 +286,40 @@ int catalog_parse(const char *text, int kind, const char *dl_base, const char *a
         }
     }
     (void)enc;
-
+    return n;
+}
+int catalog_parse(const char *text, int kind, const char *dl_base, const char *art_base,
+                  CatEntry *out, int max) {
+    cJSON *root = cJSON_Parse(text);
+    if (!root) return 0;
+    int n = parse_root(root, kind, dl_base, art_base, out, max);
     cJSON_Delete(root);
+    return n;
+}
+/* The most entries this catalog can give: one per movie / season zip / item part. */
+static int count_entries(cJSON *root) {
+    int c = 0; cJSON *x;
+    c += cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "movies"));
+    cJSON_ArrayForEach(x, cJSON_GetObjectItemCaseSensitive(root, "tvShows"))
+        c += cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(x, "seasonZips"));
+    cJSON_ArrayForEach(x, cJSON_GetObjectItemCaseSensitive(root, "items")) {
+        int k = cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(x, "parts"));
+        c += k > 0 ? k : 1;
+    }
+    return c;
+}
+int catalog_parse_alloc(const char *text, int kind, const char *dl_base, const char *art_base,
+                        CatEntry **out) {
+    *out = NULL;
+    cJSON *root = cJSON_Parse(text);
+    if (!root) return CAT_ERR_FORMAT;
+    int cap = count_entries(root), n = 0;
+    if (cap <= 0) { cJSON_Delete(root); return 0; }
+    CatEntry *cat = (CatEntry *)malloc(sizeof(CatEntry) * (size_t)cap);
+    if (!cat) { cJSON_Delete(root); return CAT_ERR_MEMORY; }
+    n = parse_root(root, kind, dl_base, art_base, cat, cap);
+    cJSON_Delete(root);
+    if (n <= 0) { free(cat); return 0; }
+    *out = cat;
     return n;
 }
