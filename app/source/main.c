@@ -6830,11 +6830,12 @@ static void home_draw(int bsel, long long rpos) {
 
     /* title + neon divider */
     ui_text_center(UI_W / 2, 12, 2, UI_NEON, "CLOWNSEC");
-    ui_text(UI_W - 6 - ui_text_w(1, APP_VERSION), 3, 1, UI_DIM, APP_VERSION);
-    { const char *bt = BUILD_TAG;   /* build stamp under the version -> "which v1.0 is this?" */
+    /* the build stamp is the version (the "v1.0" above it never changed); a newer published build
+     * (checked in the background at startup) shows UPDATE in that top line -- under the stamp it
+     * ran into the "(X: SETTINGS)" line */
+    if (s_upd[0]) ui_text(UI_W - 6 - ui_text_w(1, "UPDATE"), 3, 1, UI_RGB(255, 170, 60), "UPDATE");
+    { const char *bt = BUILD_TAG;
       ui_text(UI_W - 6 - ui_text_w(1, bt), 14, 1, UI_DIM, bt); }
-    if (s_upd[0])   /* a newer build was published (checked in the background at startup) */
-        ui_text(UI_W - 6 - ui_text_w(1, "UPDATE"), 25, 1, UI_RGB(255, 170, 60), "UPDATE");
 
     /* theme swatch button (tap or press Y) */
     {
