@@ -7280,7 +7280,7 @@ static MoflexResult bt_stream_play(const BtCfg *c, const BtItem *it, const char 
     if (!bt_tracks(c, it->id, &p.t)) { if (!bt_cancelled()) msg_screen("BIG TOP", bt_error()); return MOFLEX_QUIT_BACK; }
     if (p.t.err[0]) { msg_screen("BIG TOP", p.t.err); return MOFLEX_QUIT_BACK; }
     long long start = 0;
-    if (pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
+    if (!it->live && pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
         long t = (long)(pos_ms / 1000);
         char m[80]; snprintf(m, sizeof m, "Resume from %ld:%02ld:%02ld?", t / 3600, (t / 60) % 60, t % 60);
         int a = prompt2(title, m, "RESUME", "START OVER");
@@ -7332,6 +7332,7 @@ static MoflexResult bt_stream_play(const BtCfg *c, const BtItem *it, const char 
                     p.t.n_audio, asel, (const char (*)[8])p.t.alang, (const char (*)[48])p.t.aname, bts_set_audio,
                     NULL,
                     p.nsub, pick, (const char (*)[48])p.sname, bts_set_sub };
+    s.live = it->live;
     MoflexResult r = stream_play(&s);
     consoleInit(GFX_BOTTOM, NULL);
     gfxSetDoubleBuffering(GFX_BOTTOM, false);
@@ -7392,7 +7393,7 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
         bt_live_arm(it->id, fmt, dur_ms, pos_ms > 10000 ? pos_ms : 0);
         moflex_live_fmt_set(fmt);                         /* VIDEO > Format can change it while playing */
     }
-    if (pos_ms > 10000) moflex_resume_save(path, pos_ms * 1000);
+    if (pos_ms > 10000 && !it->live) moflex_resume_save(path, pos_ms * 1000);
     else moflex_resume_clear(path);
     /* subtitle files beside the video on the server: into moviedata/ under the video's name, where
      * the player looks for a movie's subtitles -- the default track (or the preferred language)
@@ -7436,7 +7437,9 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     moflex_open_cancellable(1);       /* B while the first reads wait gives up (the engine clears it once playing) */
     g_play_to_browser = 1;
     moflex_watched_set(path, 0);      /* the engine sets it again when this playback finishes */
+    moflex_live_set(it->live);
     MoflexResult r = play_movie(path);
+    moflex_live_set(0);
     int open_cut = moflex_open_cancelled();
     moflex_open_cancellable(0);
     bt_live_disarm();
@@ -7447,6 +7450,11 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
         return 0;
     }
     httpfile_drop_cache();                                /* the video's kept blocks: memory back */
+    if (it->live) {                                       /* mirroring: nothing to remember */
+        if (httpfile_gave_up() == 2 || r == MOFLEX_EOF)
+            msg_screen("BIG TOP", "The screen stream from Big Top stopped.\n\nIs the computer still on and on\nthis Wi-Fi?");
+        return r == MOFLEX_QUIT_EXIT;
+    }
     long long at = moflex_resume_get(path);               /* where the engine stopped (0 = the end) */
     long long dur = (long long)it->runtime * 60000;
     int gave_up = httpfile_gave_up();

@@ -1125,8 +1125,8 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
      * coming -- the sound ran on over a frozen picture. So: start only with ~2 s of video in hand,
      * and if the video runs dry mid-film, PAUSE the sound until ~1.5 s has built up again. */
     int rebuf = 0;
-    #define PREBUF_US  2000000
-    #define REBUF_US   1500000
+    #define PREBUF_US  (src->live ? 500000 : 2000000)   /* live: what's on the screen now, not 2 s ago */
+    #define REBUF_US   (src->live ? 400000 : 1500000)
     #define GATE_ARM() do { gate = 1; gate_fed = 0; if (g_have_audio) ndspChnSetPaused(0, true); clk_pause(); } while (0)
     GATE_ARM();
     int quit = 0, was_paused = 0, vol_dirty = 0, tseek = 0, tpress = 0;
@@ -1189,14 +1189,14 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 int sdir = (kh & KEY_RIGHT) ? 1 : (kh & KEY_LEFT) ? -1 : tseek;
                 int64_t st = kit_seek_hold(sdir, (kd & (KEY_RIGHT | KEY_LEFT)) || tpress, &dirty);
                 tpress = 0;
-                if (st) { seek_to = (want_seek ? seek_to : cur_us) + st; want_seek = 1; dirty = 1;
+                if (st && !src->live) { seek_to = (want_seek ? seek_to : cur_us) + st; want_seek = 1; dirty = 1;
                           if (seek_to < 0) seek_to = 0;   /* stop at the ends while held */
                           if (dur_us > 3000000 && seek_to > dur_us - 3000000) seek_to = dur_us - 3000000; }
             }
             if (toggle) { g_playing = !g_playing; dirty = 1; }
             if (scrubbing) {
                 if (kh & KEY_TOUCH) { scrub_us = kit_scrub_us(tp.px, dur_us); dirty = 1; }
-                else { seek_to = scrub_us; want_seek = 1; scrubbing = 0; }
+                else { if (!src->live) { seek_to = scrub_us; want_seek = 1; } scrubbing = 0; }
             }
             if (vol_drag) {
                 if (kh & KEY_TOUCH) { if (kit_vol_drag(tp.py)) vol_dirty = 1; dirty = 1; }
@@ -1253,6 +1253,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
         if (want_seek && !scrubbing && !tseek && !(kh & (KEY_LEFT | KEY_RIGHT))) {
             if (seek_to < 0) seek_to = 0;
             if (dur_us > 0 && seek_to > dur_us - 1000000) seek_to = dur_us - 1000000;
+            if (src->live) seek_to = 0;   /* a live picture restarts at "now", its clock from 0 */
             src->close(src->ctx, hs); hs = NULL;
             ts_reset(td); sf_clear(&g_sv); sf_clear(&g_sa);
             mp4_mvd_reset(); g_pq_n = 0; g_ftn = 0;
@@ -1395,7 +1396,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
     if (src->report) src->report(src->ctx, "stopped", result == MOFLEX_EOF ? dur_us : cur_us);
     /* a local resume point too, under the stream's key: the home screen's RESUME reads it */
     if (result == MOFLEX_EOF || (dur_us > 0 && cur_us >= dur_us - 10000000)) moflex_resume_clear(src->key);
-    else if (cur_us > 3000000) moflex_resume_save(src->key, cur_us);
+    else if (cur_us > 3000000 && !src->live) moflex_resume_save(src->key, cur_us);
     (void)drops;
     }
 

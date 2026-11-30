@@ -270,7 +270,9 @@ static int64_t resume_load(const char *movie) {
     long long us = 0; int ok = (fscanf(f, "%lld", &us) == 1); fclose(f);
     return (ok && us > 0) ? (int64_t)us : 0;
 }
+static int g_live_mode;
 static void resume_save_us(const char *movie, int64_t us) {
+    if (g_live_mode) return;
     static int made = 0;   /* create the dir once, not on every checkpoint (each mkdir hits the SD/FS) */
     if (!made) { mkdir("sdmc:/moflex_player", 0777); mkdir("sdmc:/moflex_player/resume", 0777); made = 1; }
     char p[256]; resume_path(movie, p, sizeof(p));
@@ -415,7 +417,7 @@ void moflex_set_autonext(int (*has_next)(const char *path)) { g_autonext_cb = ha
 /* End of movie: 1 = hand control back so the host can roll on to the next episode. */
 static int autonext_wanted(const char *path) { return g_autonext_cb && g_autonext_cb(path); }
 
-void moflex_watched_set(const char *path, int on) { char k[600]; watched_key(path, -1, k, sizeof k); watched_set_key(k, on); }
+void moflex_watched_set(const char *path, int on) { if (g_live_mode && on) return; char k[600]; watched_key(path, -1, k, sizeof k); watched_set_key(k, on); }
 void moflex_watched_set_at(const char *path, long long off, int on) { char k[600]; watched_key(path, off, k, sizeof k); watched_set_key(k, on); }
 
 /* ---- per-movie subtitle encoding, persisted next to the resume file ---- */
@@ -2958,6 +2960,8 @@ void moflex_live_fmt_set(int fmt) { g_live_fmt = fmt; }
  * offered, 1 = offered, 2 = offered but the server's test said it is too slow (a warning) */
 static int g_fmt_conv = 0;
 void moflex_conv3d_set(int v) { g_fmt_conv = v; }
+/* a live picture (Big Top mirroring): no seeking, a short pre-roll, no resume point or watched mark */
+void moflex_live_set(int on) { g_live_mode = on; }
 int  moflex_conv3d_get(void) { return g_fmt_conv; }
 int  moflex_live_fmt_get(void) { return g_live_fmt; }
 static int g_view_sel = 0, g_view_rep = 0;
@@ -5600,7 +5604,8 @@ static MoflexResult moflex_play_ring(const char *path) {
     /* pre-roll depth, clamped to a small ring. A Big Top stream banks the ring nearly full first
      * (~1 s on an Old 3DS): starting on 8 pairs (a third of a second) let the first network
      * stalls -- up to 1.2 s in ring_stats -- show as skips until the bank caught up */
-    const int PRIME = !strncmp(path, "bigtop:", 7) && NB > 4 ? NB - 2
+    const int PRIME = g_live_mode && NB > 6 ? 6           /* live: about a third of a second */
+                    : !strncmp(path, "bigtop:", 7) && NB > 4 ? NB - 2
                     : (NB >= 16) ? 8 : (NB > 2 ? NB / 2 : 1);
     int64_t cur_us = 0, dur_us = m.duration_us, seek_to_us = 0; int want_seek = 0;
     int scrubbing = 0; int64_t scrub_us = 0;   /* touch-drag on the bar: preview while held, seek on release */
@@ -5992,6 +5997,7 @@ static MoflexResult moflex_play_ring(const char *path) {
                 seek_to_us = cur_us; want_seek = 1;
             }
         }
+        if (g_live_mode && want_seek) want_seek = 0;   /* a live picture has nowhere else to go */
         {   int seek_ui = scrubbing || tseek || (want_seek && (kh & (KEY_LEFT | KEY_RIGHT)));
             if (seek_ui) pv_wait = 0;
             if (seek_ui && !pv_hold) {          /* stop playing once: the worker switches to stills */
@@ -6613,7 +6619,7 @@ static MoflexResult moflex_play_ring(const char *path) {
             resume_clear(path); moflex_watched_set(path, 1);   /* finished -> watched */
             if (dur_us > 0) cur_us = dur_us;
             dirty = 1;
-            if (autonext_wanted(path)) { result = MOFLEX_EOF; break; }   /* -> next episode */
+            if (!g_live_mode && autonext_wanted(path)) { result = MOFLEX_EOF; break; }   /* -> next episode */
         }
         /* No banking on this thread now: when no new frame is due (and no UI change), pace to VBlank so
          * the present-due check runs once per refresh -> steady cadence. Present iterations (show>=0)
@@ -7493,7 +7499,7 @@ static MoflexResult moflex_play_soft(const char *path) {
             resume_clear(path); moflex_watched_set(path, 1);
             if (dur_us > 0) cur_us = dur_us;
             dirty = 1;
-            if (autonext_wanted(path)) { result = MOFLEX_EOF; break; }   /* -> next episode */
+            if (!g_live_mode && autonext_wanted(path)) { result = MOFLEX_EOF; break; }   /* -> next episode */
         }
         if (show < 0 && !worked && !dirty) gspWaitForVBlank();
     }

@@ -38,6 +38,7 @@ typedef struct {
     char fmt[8];                  /* the file's container: "MOFLEX", "MP4", "MKV", ... */
     char kind[16];                /* a movie's type: "movie" / "short" / "musicvideo" (shows: type "show") */
     int  conv3d;                  /* a 2D stream Big Top can convert to 3D as it plays (fmt 3) */
+    int  live;                    /* mirroring: a live picture -- no end, no seeking, no resume point */
 } BtItem;
 
 /* a streamed video's tracks (GET /api/items/<id>) */

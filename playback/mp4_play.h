@@ -42,6 +42,8 @@ typedef struct {
     int         n_subs, sub_sel;
     const char  (*sub_name)[48];
     int         (*set_sub)(void *ctx, int idx, long long now_us, char *path, int cap);
+    int         live;         /* a live picture (Big Top mirroring): no seeking, a short start-up
+                               * buffer, a restart picks up "now", and no resume point */
 } StreamSrc;
 #define STREAM_SUB_FILE    1   /* load the file in path */
 #define STREAM_SUB_ARRIVE  2   /* cues will come through subs_take: start empty */
