@@ -406,7 +406,7 @@ MoflexResult mp4_play(const char *path) {
     /* Side-by-side 3D = a double-wide frame. Detect by ASPECT, not absolute width, so any
      * resolution works: two 16:9 halves = 3.55:1, two 400x240 halves = 3.33:1, while normal 2D
      * films top out around 2.4:1. Threshold 2.7:1 splits them cleanly. */
-    int sbs = (m.height > 0 && m.width * 10 > m.height * 27);
+    int sbs = (m.height > 0 && m.width * 10 > m.height * 30);   /* two 16:9 halves 3.55:1; films top out at 2.76:1 */
     /* fmt: 0 = 2D, 1 = SBS, 2 = half SBS. A double-wide frame is SBS by its shape alone. A normal
      * 16:9 frame can be 2D or HALF SBS (two squeezed eyes) and the pixels cannot say which, so
      * the name decides -- "HSBS", "Half-SBS", or an "SBS" / "LR" tag on a frame too narrow to be

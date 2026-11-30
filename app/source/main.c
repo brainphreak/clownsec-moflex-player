@@ -6416,7 +6416,7 @@ static int plex_fmt(const PlexItem *it, int lib3d) {
     if (ci_contains(it->edition, "full sbs") || ci_contains(it->edition, "fsbs")) return 1;
     if (ci_contains(it->edition, "half sbs") || ci_contains(it->edition, "hsbs") ||
         ci_contains(it->edition, "half-sbs")) return 2;
-    int wide = it->width && it->height && it->width * 10 > it->height * 27;
+    int wide = it->width && it->height && it->width * 10 > it->height * 30;   /* not 2.76:1 scope films */
     if (ci_contains(it->edition, "2d")) return 0;
     if (ci_contains(it->edition, "sbs") || ci_contains(it->edition, "3d") ||
         ci_contains(it->title, " 3d") || ci_contains(it->title, "sbs"))
