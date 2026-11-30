@@ -25,18 +25,33 @@
 
 static char g_err[200];
 const char *bt_error(void) { return g_err; }
+static char g_key[24];
+static long g_last_code;
+long bt_last_code(void) { return g_last_code; }
+void bt_set_key(const char *key) {
+    int n = 0;                                   /* as typed: no spaces or dashes, lower case */
+    for (const char *p = key ? key : ""; *p && n < (int)sizeof g_key - 1; p++)
+        if (*p != ' ' && *p != '-') g_key[n++] = (*p >= 'A' && *p <= 'Z') ? *p + 32 : *p;
+    g_key[n] = 0;
+}
+void bt_add_key(char *url, size_t cap) {
+    if (!g_key[0]) return;
+    size_t L = strlen(url);
+    snprintf(url + L, cap > L ? cap - L : 0, "%ckey=%s", strchr(url, '?') ? '&' : '?', g_key);
+}
 
 int bt_cfg_load(BtCfg *c) {
     memset(c, 0, sizeof *c);
     FILE *f = fopen(BT_CFG, "rb");
     if (f) {
         char ln[160]; int i = 0;
-        while (fgets(ln, sizeof ln, f) && i < 4) {
+        while (fgets(ln, sizeof ln, f) && i < 5) {
             char *nl = strpbrk(ln, "\r\n"); if (nl) *nl = 0;
             if (i == 0) snprintf(c->url, sizeof c->url, "%s", ln);
             if (i == 1) snprintf(c->name, sizeof c->name, "%s", ln);
             if (i == 2) snprintf(c->id, sizeof c->id, "%s", ln);
             if (i == 3) snprintf(c->client, sizeof c->client, "%s", ln);
+            if (i == 4) snprintf(c->key, sizeof c->key, "%s", ln);
             i++;
         }
         fclose(f);
@@ -47,12 +62,13 @@ int bt_cfg_load(BtCfg *c) {
                  (unsigned long)(svcGetSystemTick() & 0xffff));
         bt_cfg_save(c);
     }
+    bt_set_key(c->key);
     return c->url[0] != 0;
 }
 void bt_cfg_save(const BtCfg *c) {
     mkdir("sdmc:/moflex_player", 0777);
     FILE *f = fopen(BT_CFG, "wb"); if (!f) return;
-    fprintf(f, "%s\n%s\n%s\n%s\n", c->url, c->name, c->id, c->client);
+    fprintf(f, "%s\n%s\n%s\n%s\n%s\n", c->url, c->name, c->id, c->client, c->key);
     fclose(f);
 }
 
@@ -88,6 +104,7 @@ static long bt_req(const char *base, const char *client, const char *path, char 
     if (!downloader_init()) { snprintf(g_err, sizeof g_err, "Network is not available."); return -1; }
     CURL *e = curl_easy_init(); if (!e) return -1;
     char url[512]; snprintf(url, sizeof url, "%s%s", base, path);
+    bt_add_key(url, sizeof url);
     char ch[64]; snprintf(ch, sizeof ch, "X-BigTop-Client: %s", client ? client : "");
     struct curl_slist *hl = curl_slist_append(NULL, ch);
     hl = curl_slist_append(hl, "X-BigTop-Features: groups");   /* a film with extras: one "group" row */
@@ -112,6 +129,7 @@ static long bt_req(const char *base, const char *client, const char *path, char 
     CURLcode rc = curl_easy_perform(e);
     long code = 0; curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(hl); curl_easy_cleanup(e);
+    g_last_code = rc == CURLE_OK ? code : -1;
     if (rc == CURLE_ABORTED_BY_CALLBACK && g_bt_cut) {
         snprintf(g_err, sizeof g_err, "Cancelled.");
         free(m.p); return -1;
@@ -120,7 +138,11 @@ static long bt_req(const char *base, const char *client, const char *path, char 
         snprintf(g_err, sizeof g_err, "Can't reach Big Top at %s (%s).", base, curl_easy_strerror(rc));
         free(m.p); return -1;
     }
-    if (code >= 400) snprintf(g_err, sizeof g_err, "Big Top answered HTTP %ld.", code);
+    if (code == 401) snprintf(g_err, sizeof g_err, g_key[0] ? "Big Top didn't accept the access key.\nType it again: Big Top > server > ENTER ADDRESS."
+                                                             : "Big Top needs its access key from outside\nthe home: Big Top > server > ENTER ADDRESS.");
+    else if (code == 403) snprintf(g_err, sizeof g_err, "Big Top refused: remote access is off.\nTurn it on in Big Top's Settings at home.");
+    else if (code == 429) snprintf(g_err, sizeof g_err, "Too many wrong keys: Big Top shut this\nconnection out for 30 minutes.");
+    else if (code >= 400) snprintf(g_err, sizeof g_err, "Big Top answered HTTP %ld.", code);
     *out = m.p;
     return code;
 }
@@ -319,6 +341,7 @@ void bt_poster_url(const BtCfg *c, const BtItem *it, int w, int h, char *out, in
         kind = "shows";
     }
     snprintf(out, (size_t)cap, "%s/api/%s/%s/poster?w=%d&h=%d", c->url, kind, id, w, h);
+    bt_add_key(out, (size_t)cap);
 }
 
 void bt_progress(const BtCfg *c, const char *item_id, long long pos_ms, long long dur_ms, const char *state) {
@@ -421,6 +444,7 @@ FILE *bt_open_media(const char *path) {
         snprintf(url, sizeof url, "%s/api/items/%s/stream.moflex?fmt=%d%s&client=%s",
                  g_play_cfg.url, id, g_live.fmt == 3 ? 0 : g_live.fmt, g_live.fmt == 3 ? "&conv3d=1" : "",
                  g_play_cfg.client);
+        bt_add_key(url, sizeof url);
         /* start where playback will: the resume point as it is NOW -- after the Resume / Start over
          * prompt, which clears it on Start over (arming with the old point made Start over resume).
          * The same rule as the engine's: past 3 s and not in the last 10 s. */
@@ -433,6 +457,7 @@ FILE *bt_open_media(const char *path) {
     long long size = -1;
     for (int i = 0; i < 8; i++) if (!strcmp(g_sizes[i].id, id) && g_sizes[i].size > 0) size = g_sizes[i].size;
     char url[256]; snprintf(url, sizeof url, "%s/api/items/%s/file", g_play_cfg.url, id);
+    bt_add_key(url, sizeof url);
     return httpfile_open(url, size, 0);
 }
 
@@ -468,6 +493,7 @@ HttpStream *bt_stream_open(const BtCfg *c, const char *id, long long at_ms, int 
     /* fmt 3 = 2D to 3D: Big Top converts the 2D video to full side-by-side (drawn as fmt 1) */
     snprintf(url, sizeof url, "%s/api/items/%s/stream.ts?t=%lld&fmt=%d%s&audio=%d&burn=%d&client=%s",
              c->url, id, at_ms > 0 ? at_ms : 0, fmt == 3 ? 1 : fmt, fmt == 3 ? "&conv3d=1" : "", audio, burn, c->client);
+    bt_add_key(url, sizeof url);
     HttpStream *s = hs_open(url, NULL, 2u << 20);
     if (!s) snprintf(g_err, sizeof g_err, "Could not start the stream.");
     return s;

@@ -11,8 +11,15 @@ typedef struct {
     char name[64];
     char id[24];         /* the server's own id: survives an address change */
     char client[32];     /* this console's id, for per-console watch progress */
+    char key[24];        /* remote access key ("" at home): Big Top asks for it from outside */
 } BtCfg;
-int  bt_cfg_load(BtCfg *c);           /* 1 = a server is set up */
+int  bt_cfg_load(BtCfg *c);           /* 1 = a server is set up (also makes its key the one sent) */
+/* The access key every Big Top request carries ("" = none); bt_add_key appends it to a URL. */
+void bt_set_key(const char *key);
+void bt_add_key(char *url, size_t cap);
+/* the HTTP status of the last request (401: needs the key, 403: remote access off, 429: too many
+ * wrong keys; -1: unreachable) */
+long bt_last_code(void);
 void bt_cfg_save(const BtCfg *c);
 
 /* one row of a list: library, movie, show, season or episode */

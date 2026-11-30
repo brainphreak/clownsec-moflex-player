@@ -7076,6 +7076,7 @@ typedef struct { int ok, cancelled; long http; unsigned long long bytes; u64 con
 static void bt_nettest_run(const char *base, BtNet *r, int show) {
     memset(r, 0, sizeof *r);
     char url[200]; snprintf(url, sizeof url, "%s/api/nettest?kb=8192", base);
+    bt_add_key(url, sizeof url);
     HttpStream *hs = hs_open_core(url, NULL, 1024 * 1024, 1);
     if (!hs) return;
     static uint8_t buf[64 * 1024];
@@ -7164,6 +7165,7 @@ static void bt_setup(void) {
             }
             snprintf(c.url, sizeof c.url, "%s", sv[pick].url); snprintf(c.name, sizeof c.name, "%s", sv[pick].name);
             snprintf(c.id, sizeof c.id, "%s", sv[pick].id);
+            c.key[0] = 0; bt_set_key("");              /* on this Wi-Fi: no key needed */
             bt_cfg_save(&c);
             char m[200]; snprintf(m, sizeof m, "Using %s\n%s", c.name, c.url);
             msg_screen("BIG TOP SERVER", m);
@@ -7175,15 +7177,29 @@ static void bt_setup(void) {
             char url[128]; bt_norm_url(in, url, sizeof url);
             msg_screen_nowait("BIG TOP SERVER", "Connecting...\n\nB: cancel");
             BtServer info;
-            if (!bt_ping(url, &info)) { char m[260]; snprintf(m, sizeof m, "No Big Top at %s\n\n%s", url, bt_error()); msg_screen("BIG TOP SERVER", m); continue; }
+            char key[24] = "";
+            bt_set_key(!strcmp(url, c.url) ? c.key : "");   /* the same server again: its key */
+            if (!strcmp(url, c.url)) snprintf(key, sizeof key, "%s", c.key);
+            int ok = bt_ping(url, &info);
+            /* from outside the home Big Top asks for its access key (Settings shows it) */
+            for (int tries = 0; !ok && (bt_last_code() == 401) && tries < 3; tries++) {
+                char in2[24] = "";
+                if (!kbd_text("Access key (Big Top's Settings)", in2, sizeof in2)) break;
+                bt_set_key(in2); snprintf(key, sizeof key, "%s", in2);
+                msg_screen_nowait("BIG TOP SERVER", "Connecting...\n\nB: cancel");
+                ok = bt_ping(url, &info);
+            }
+            if (!ok) { char m[300]; snprintf(m, sizeof m, "No Big Top at %s\n\n%s", url, bt_error()); msg_screen("BIG TOP SERVER", m);
+                       bt_set_key(c.key); continue; }
             snprintf(c.url, sizeof c.url, "%s", url); snprintf(c.name, sizeof c.name, "%s", info.name);
             snprintf(c.id, sizeof c.id, "%s", info.id);
+            snprintf(c.key, sizeof c.key, "%s", key);
             bt_cfg_save(&c);
             char m[200]; snprintf(m, sizeof m, "Using %s\n%s", c.name, c.url);
             msg_screen("BIG TOP SERVER", m);
             return;
         }
-        if (k == 2 && have) { c.url[0] = c.name[0] = c.id[0] = 0; bt_cfg_save(&c); }
+        if (k == 2 && have) { c.url[0] = c.name[0] = c.id[0] = c.key[0] = 0; bt_set_key(""); bt_cfg_save(&c); }
     }
 }
 
