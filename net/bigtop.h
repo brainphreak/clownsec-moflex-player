@@ -39,6 +39,8 @@ typedef struct {
     char kind[16];                /* a movie's type: "movie" / "short" / "musicvideo" (shows: type "show") */
     int  conv3d;                  /* a 2D stream Big Top can convert to 3D as it plays (fmt 3) */
     int  live;                    /* mirroring: a live picture -- no end, no seeking, no resume point */
+    int  mouse;                   /* mirroring: the 3DS can steer the computer's mouse ... */
+    char token[40];               /* ... with this token (fresh from bt_item) */
 } BtItem;
 
 /* a streamed video's tracks (GET /api/items/<id>) */

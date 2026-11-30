@@ -7359,6 +7359,21 @@ static int bt_play(const BtCfg *c, const BtItem *it, const char *title) {
      * server, a network hiccup), 2D -> 3D was hidden for the whole visit: ask again before playing */
     if (!s_bt_srv_ok && it->conv3d && !it->is3d) s_bt_srv_ok = bt_ping(c->url, &s_bt_srv);
     int cl = bt_conv_level(it);
+    if (it->live) {  /* mirroring: its own screen switches 2D / 2D->3D / side by side -- no question */
+        BtItem fresh;
+        if (!bt_item(c, it->id, &fresh)) fresh = *it;
+        char host[128] = "";
+        const char *h = strstr(c->url, "://"); h = h ? h + 3 : c->url;
+        snprintf(host, sizeof host, "%s", h);
+        char *colon = strchr(host, ':'); if (colon) *colon = 0;
+        char *slash = strchr(host, '/'); if (slash) *slash = 0;
+        mirror_setup(host, fresh.token, fresh.mouse, cl == 1, title);
+        moflex_conv3d_set(cl);
+        int r = bt_play_(c, it, title);
+        moflex_conv3d_set(0);
+        mirror_off();
+        return r;
+    }
     if (cl == 1) {   /* offered: ask once per video (VIDEO > Format changes it later) */
         char key[48]; snprintf(key, sizeof key, "bigtop:%s", it->id);
         if (moflex_fmt_load_key(key) < 0) {

@@ -170,6 +170,7 @@ static void fill(BtItem *it, cJSON *e) {
     js(e, "fmt", it->fmt, sizeof it->fmt);
     it->conv3d = (int)jn(e, "conv3d");
     it->live = (int)jn(e, "live");
+    it->mouse = (int)jn(e, "mouse"); js(e, "inputToken", it->token, sizeof it->token);
 }
 static int fill_array(cJSON *arr, BtItem **out, const char *force_type) {
     int n = cJSON_GetArraySize(arr);

@@ -1019,6 +1019,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
     if (src->n_subs > 1 && src->sub_name && src->set_sub)
         kit_set_sub_tracks(src->n_subs, src->sub_name, src->sub_sel);
     kit_fmt_set(fmt);
+    if (src->live) mirror_set_mode(fmt);
     kit_saves_baseline();
     aptHook(&g_mp4_apt_cookie, mp4_apt_hook, NULL);
     for (int f = 0; f < 2; f++) kit_draw(&gpu, img[0][0], img[0][1], is3d, title, src->start_us, dur_us, 1);
@@ -1158,6 +1159,12 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             } }
         kit_input(&kd, &kh, &dirty);
         kit_idle(g_playing, kd, kh, &dirty);
+        if (src->live && mirror_active()) {     /* Big Top mirroring: its own controls */
+            int nm = 0, a = mirror_input(kd, kh, &tp, &nm);
+            if (a == 1) { result = MOFLEX_QUIT_BACK; break; }
+            if (a == 2) { fmt = nm; kit_fmt_save(src->key, fmt); *restart_at = 0; break; }   /* reopened that way */
+            kd = 0; kh = 0;
+        }
         if (kit_menu_open()) {
             kit_menu_input(kd, kh, tp, is3d, src->key);
             if (kd || (kh & (KEY_TOUCH | KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN))) dirty = 1;
@@ -1369,6 +1376,21 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             }
         }
 
+        if (src->live) {
+            /* mirroring: pictures shown a second and what's held, for its screen -- and when more
+             * than ~0.9 s piled up (Wi-Fi hiccups), the sound (the clock) runs 6% fast until it's
+             * back under half a second, so the picture stays close to the computer's */
+            static u64 st_t; static int st_n, fast;
+            if (newframe) st_n++;
+            u64 tn = osGetTime();
+            if (!st_t || tn < st_t) st_t = tn;
+            if (tn - st_t >= 1000) { mirror_stats(st_n * 1000.0f / (float)(tn - st_t), sf_span(&g_sv) / 1e6f); st_n = 0; st_t = tn; dirty = 1; }
+            if (g_have_audio && !gate) {
+                int64_t sp = sf_span(&g_sv);
+                if (!fast && sp > 900000) { fast = 1; ndspChnSetRate(0, (float)g_aac.rate * 1.06f); }
+                else if (fast && sp < 450000) { fast = 0; ndspChnSetRate(0, (float)g_aac.rate); }
+            } else fast = 0;
+        }
         int64_t disp_us = scrubbing ? scrub_us : (want_seek ? seek_to : cur_us);
         int sec = (int)(disp_us / 1000000);
         if (sec != last_sec) { last_sec = sec; dirty = 1; }

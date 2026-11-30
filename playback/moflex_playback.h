@@ -50,6 +50,15 @@ void moflex_set_idle_step_hook(const char *(*fn)(int dir));
  * server tested too slow (shown with a warning). Set before playing a Big Top video, 0 after. */
 void moflex_conv3d_set(int v);
 void moflex_live_set(int on);   /* the next playback is a live picture (Big Top mirroring) */
+/* Big Top mirroring: its own bottom screen (status, 2D / 2D->3D / SBS 3D) and the circle pad as the
+ * computer's mouse. host/token from the server (token "" or mouse 0: no mouse). */
+void mirror_setup(const char *host, const char *token, int mouse, int can_conv, const char *title);
+void mirror_off(void);
+int  mirror_active(void);
+void mirror_set_mode(int fmt);
+void mirror_stats(float fps, float buffered_s);
+#include <3ds.h>
+int  mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out);   /* 1 stop, 2 mode */
 int  moflex_conv3d_get(void);   /* a saved "2D -> 3D" counts only while this is non-zero */
 /* A Big Top stream's first reads: B gives up (the app turns it on around the open; the engine turns
  * it off once the film is playing). moflex_open_cancelled() = B ended the open. */

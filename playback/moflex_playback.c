@@ -2778,7 +2778,9 @@ static void g_panel_sw(C3D_RenderTarget *bot, const char *title, int64_t cur, in
 /* Bring the panel texture up to date (software draw + tiled upload) when a visible element changed.
  * The ring engine calls this in the spare refreshes BETWEEN film frames: done inside a present it
  * pushed that frame a refresh late on Old 3DS -- a small hitch every second, when the clock ticked. */
+static void mirror_prep(void);
 static void g_panel_prep(const char *title, int64_t cur, int64_t dur, int playing) {
+    if (mirror_active()) { mirror_prep(); return; }   /* Big Top mirroring: its own screen */
     if (!ui_tex_init()) return;
     g_panel_age = 0;
     static int64_t l_sec = -1; static int l_bar = -1, l_play = -1, l_vol = -1, l_batt = -2, l_chg = -1, l_zm = -1;
@@ -5626,6 +5628,8 @@ static MoflexResult moflex_play_ring(const char *path) {
     g_submenu = 0; g_sub_sel = 0;               /* subtitle menu starts closed */
     g_kit_fmt_row = g_live_fmt >= 0;            /* live stream: VIDEO gets the Format row */
     if (g_kit_fmt_row) { g_kit_fmt = g_live_fmt; g_kit_fmt_changed = 0; }
+    if (g_live_mode) mirror_set_mode(g_live_fmt < 0 ? 0 : g_live_fmt);
+    u64 mir_t = 0; int mir_n = 0;               /* mirroring: pictures shown per second */
     g_kit_fmt_pend = -1;
     g_touch_locked = 0; g_lock_toast = 0; g_backlight_on = 1;   /* touch unlocked, backlight on */
     int64_t rpos = resume_load(path), last_save = 0;
@@ -5845,6 +5849,12 @@ static MoflexResult moflex_play_ring(const char *path) {
                 result = MOFLEX_REPLAY; break;
             }
         } else {
+        if (g_live_mode && mirror_active()) {
+            int nm = 0, a = mirror_input(kd, kh, &tp, &nm);
+            if (a == 1) { result = MOFLEX_QUIT_BACK; break; }
+            if (a == 2) { g_live_fmt = nm; result = MOFLEX_REPLAY; break; }   /* reopened in the new mode */
+            kd = 0; kh = 0;
+        }
         if (kd & KEY_B) { result = MOFLEX_QUIT_BACK; break; }
 #ifdef LAB_AUTOPLAY
         if (g_lab_deadline && osGetTime() > g_lab_deadline) { result = MOFLEX_QUIT_BACK; break; }
@@ -6560,6 +6570,15 @@ static MoflexResult moflex_play_ring(const char *path) {
             u64 _tg = svcGetSystemTick(); C3D_FrameEnd(0); pf_gpu += svcGetSystemTick() - _tg;
             dirty2 = dirty; dirty = 0;   /* second pass fills the other buffer (see above) */
             if (show >= 0) {
+                if (g_live_mode) {
+                    u64 tn = osGetTime(); mir_n++;
+                    if (!mir_t) mir_t = tn;
+                    if (tn - mir_t >= 1000) {
+                        float f = mir_n * 1000.0f / (float)(tn - mir_t);
+                        mirror_stats(f, f > 0 ? (float)(s.wr - rd) / f : 0);
+                        mir_n = 0; mir_t = tn;
+                    }
+                }
                 u64 nt = svcGetSystemTick();   /* cadence: refreshes this newly-shown frame replaced */
                 if (cad_last) { int v = (int)((double)(nt - cad_last) * 1000.0 / SYSCLOCK_ARM11 / VS_MS + 0.5);
                                 if (v == 2) cad_v2++; else if (v == 3) cad_v3++; else cad_vx++;
@@ -8074,3 +8093,127 @@ int moflex_subs_wanted(const char *key, const char *audio_lang) {
     }
 }
 void moflex_subs_set(int on) { g_sub_on = !!on; }
+
+/* ==================== Big Top mirroring: its own bottom screen and controls ====================
+ * A live screen from Big Top has nothing to seek, pause or pick: the bottom screen shows what it is
+ * doing and three ways to show it (2D, 2D->3D, side-by-side 3D), X stops, and the circle pad / A /
+ * B / D-pad steer the computer's mouse (UDP to Big Top's discovery port, with the session token). */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+
+static struct {
+    int on, mouse, can_conv, mode;          /* mode: the fmt shown -- 0 2D, 3 2D->3D, 2 side by side */
+    int sock; struct sockaddr_in to; char token[40];
+    float ax, ay;                           /* sub-pixel movement carried to the next packet */
+    int btn_sent; u64 wheel_at, sent_at;
+    char title[64]; float fps, buf_s; int drawn_sig; int dirty;
+} g_mir = { .sock = -1 };
+
+void mirror_setup(const char *host, const char *token, int mouse, int can_conv, const char *title) {
+    mirror_off();
+    g_mir.on = 1; g_mir.can_conv = can_conv; g_mir.mouse = 0; g_mir.dirty = 1; g_mir.drawn_sig = -1;
+    snprintf(g_mir.title, sizeof g_mir.title, "%s", title ? title : "");
+    if (!mouse || !token || !token[0] || !host || !host[0]) return;
+    struct hostent *he = gethostbyname(host);
+    if (!he || !he->h_addr_list[0]) return;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    memset(&g_mir.to, 0, sizeof g_mir.to);
+    g_mir.to.sin_family = AF_INET; g_mir.to.sin_port = htons(32501);
+    memcpy(&g_mir.to.sin_addr, he->h_addr_list[0], 4);
+    g_mir.sock = s; g_mir.mouse = 1;
+    snprintf(g_mir.token, sizeof g_mir.token, "%s", token);
+}
+void mirror_off(void) {
+    if (g_mir.sock >= 0) {
+        if (g_mir.btn_sent) {                 /* never leave a button held down on the computer */
+            char p[96]; int n = snprintf(p, sizeof p, "BTIN %s 0 0 0 0", g_mir.token);
+            sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+        }
+        close(g_mir.sock);
+    }
+    memset(&g_mir, 0, sizeof g_mir); g_mir.sock = -1;
+}
+int  mirror_active(void) { return g_mir.on; }
+void mirror_set_mode(int fmt) { if (g_mir.mode != fmt) g_mir.dirty = 1; g_mir.mode = fmt; }
+void mirror_stats(float fps, float buffered_s) { g_mir.fps = fps; g_mir.buf_s = buffered_s; }
+
+#define MIR_BY 64
+#define MIR_BH 56
+static const int mir_modes[3] = { 0, 3, 2 };
+static int mir_btn_x(int i) { return 8 + i * 104; }
+
+/* 0 nothing, 1 stop mirroring, 2 another mode (*mode_out: its fmt). Sends the mouse packet. */
+int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
+    if (!g_mir.on) return 0;
+    if (kd & KEY_X) return 1;
+    if ((kd & KEY_TOUCH) && tp && tp->py >= MIR_BY && tp->py < MIR_BY + MIR_BH) {
+        for (int i = 0; i < 3; i++)
+            if (tp->px >= mir_btn_x(i) && tp->px < mir_btn_x(i) + 96) {
+                int m = mir_modes[i];
+                if (m == 3 && !g_mir.can_conv) return 0;
+                if (m == g_mir.mode) return 0;
+                *mode_out = m; return 2;
+            }
+    }
+    if (g_mir.sock < 0) return 0;
+    /* circle pad: a small dead zone, then speed grows with the square of the push (fine aiming
+     * near the middle, fast across a big screen at the edge) */
+    circlePosition cp; hidCircleRead(&cp);
+    float fx = 0, fy = 0;
+    int mag = (int)sqrtf((float)(cp.dx * cp.dx + cp.dy * cp.dy));
+    if (mag > 14) {
+        float v = (mag - 14) / 142.0f; if (v > 1) v = 1;
+        float sp = 2.0f + v * v * 38.0f;               /* pixels per refresh */
+        fx = cp.dx / (float)mag * sp; fy = -cp.dy / (float)mag * sp;
+    }
+    g_mir.ax += fx; g_mir.ay += fy;
+    int dx = (int)g_mir.ax, dy = (int)g_mir.ay;
+    g_mir.ax -= dx; g_mir.ay -= dy;
+    int btn = ((kh & KEY_A) ? 1 : 0) | ((kh & KEY_B) ? 2 : 0);
+    int wheel = 0; u64 now = osGetTime();
+    if (kh & (KEY_DUP | KEY_DDOWN)) {
+        if ((kd & (KEY_DUP | KEY_DDOWN)) || now - g_mir.wheel_at > 90) {
+            wheel = (kh & KEY_DUP) ? 1 : -1; g_mir.wheel_at = now;
+        }
+    }
+    if (dx || dy || btn != g_mir.btn_sent || wheel) {
+        char p[96];
+        int n = snprintf(p, sizeof p, "BTIN %s %d %d %d %d", g_mir.token, dx, dy, btn, wheel);
+        sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+        g_mir.btn_sent = btn; g_mir.sent_at = now;
+    }
+    return 0;
+}
+
+/* the bottom screen, drawn into the panel texture when something on it changed */
+static void mirror_prep(void) {
+    if (!ui_tex_init()) return;
+    int sig = g_mir.mode * 7 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3;
+    if (!g_mir.dirty && sig == g_mir.drawn_sig) return;
+    g_mir.dirty = 0; g_mir.drawn_sig = sig;
+    ui_capture(1); g_panel_buf_ok = 0;
+    ui_begin(GFX_BOTTOM);
+    ui_clear(UI_BG);
+    ui_text(10, 8, 2, UI_INK, "MIRRORING");
+    {   char t[48]; snprintf(t, sizeof t, "%.38s", g_mir.title); ui_text(10, 34, 1, UI_DIM, t); }
+    static const char *lab[3] = { "2D", "2D -> 3D", "SBS 3D" };
+    for (int i = 0; i < 3; i++) {
+        int m = mir_modes[i], ok = m != 3 || g_mir.can_conv;
+        ui_button(mir_btn_x(i), MIR_BY, 96, MIR_BH, ok ? lab[i] : "(no 2D->3D)", m == g_mir.mode, ok ? UI_NEON : UI_DIM);
+    }
+    char ln[80];
+    if (g_mir.fps > 0) snprintf(ln, sizeof ln, "%.0f pictures a second   %.1f s held", g_mir.fps, g_mir.buf_s);
+    else snprintf(ln, sizeof ln, "Waiting for the picture...");
+    ui_text(10, 132, 1, UI_INK, ln);
+    if (g_mir.mouse) {
+        ui_text(10, 156, 1, UI_DIM, "Circle pad: mouse    A: click");
+        ui_text(10, 170, 1, UI_DIM, "B: right-click    D-pad: scroll");
+    } else ui_text(10, 156, 1, UI_DIM, "Mouse control: Big Top on Windows only");
+    ui_text(10, 218, 1, UI_DIM, "X: stop mirroring        L+R: lock");
+    panel_lock_toast();
+    ui_tex_upload();
+}
