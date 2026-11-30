@@ -8110,8 +8110,10 @@ static struct {
     float ax, ay;                           /* sub-pixel movement carried to the next packet */
     int btn_sent; u64 wheel_at, sent_at;
     char title[64]; float fps, buf_s; int drawn_sig; int dirty;
+    int sel;                                /* the D-pad's button: 0..2 the modes, 3 Stop (A presses it) */
 } g_mir = { .sock = -1 };
 
+static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
 void mirror_setup(const char *host, const char *token, int mouse, int can_conv, const char *title) {
     mirror_off();
     g_mir.on = 1; g_mir.can_conv = can_conv; g_mir.mouse = 0; g_mir.dirty = 1; g_mir.drawn_sig = -1;
@@ -8138,26 +8140,51 @@ void mirror_off(void) {
     memset(&g_mir, 0, sizeof g_mir); g_mir.sock = -1;
 }
 int  mirror_active(void) { return g_mir.on; }
-void mirror_set_mode(int fmt) { if (g_mir.mode != fmt) g_mir.dirty = 1; g_mir.mode = fmt; }
+void mirror_set_mode(int fmt) {
+    if (g_mir.mode != fmt) g_mir.dirty = 1;
+    g_mir.mode = fmt;
+    for (int i = 0; i < 3; i++) if (mir_modes_(i) == fmt) g_mir.sel = i;   /* the D-pad starts on what's shown */
+}
 void mirror_stats(float fps, float buffered_s) { g_mir.fps = fps; g_mir.buf_s = buffered_s; }
 
-#define MIR_BY 64
-#define MIR_BH 56
+#define MIR_BY 58
+#define MIR_BH 52
+#define MIR_SY 182          /* the Stop button */
+#define MIR_SH 40
 static const int mir_modes[3] = { 0, 3, 2 };
 static int mir_btn_x(int i) { return 8 + i * 104; }
 
-/* 0 nothing, 1 stop mirroring, 2 another mode (*mode_out: its fmt). Sends the mouse packet. */
+/* 0 nothing, 1 stop mirroring, 2 another mode (*mode_out: its fmt). Sends the mouse packet.
+ * Like every other screen: B goes back (stops), the D-pad picks a button, A presses it. The mouse
+ * is the circle pad, Y the left button (on the left), X the right; L / R scroll. */
+static int mir_press(int i, int *mode_out) {
+    if (i == 3) return 1;
+    int m = mir_modes[i];
+    if ((m == 3 && !g_mir.can_conv) || m == g_mir.mode) return 0;
+    *mode_out = m; return 2;
+}
 int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
     if (!g_mir.on) return 0;
-    if (kd & KEY_X) return 1;
-    if ((kd & KEY_TOUCH) && tp && tp->py >= MIR_BY && tp->py < MIR_BY + MIR_BH) {
-        for (int i = 0; i < 3; i++)
-            if (tp->px >= mir_btn_x(i) && tp->px < mir_btn_x(i) + 96) {
-                int m = mir_modes[i];
-                if (m == 3 && !g_mir.can_conv) return 0;
-                if (m == g_mir.mode) return 0;
-                *mode_out = m; return 2;
-            }
+    if (kd & KEY_B) return 1;
+    if (kd & (KEY_DLEFT | KEY_DRIGHT)) {
+        int d = (kd & KEY_DRIGHT) ? 1 : -1;
+        for (int k = 0; k < 4; k++) {               /* skip a mode that isn't offered */
+            g_mir.sel = (g_mir.sel + d + 4) % 4;
+            if (g_mir.sel == 3 || mir_modes[g_mir.sel] != 3 || g_mir.can_conv) break;
+        }
+        g_mir.dirty = 1;
+    }
+    if (kd & (KEY_DUP | KEY_DDOWN)) {               /* the Stop row below the modes */
+        if ((kd & KEY_DDOWN) && g_mir.sel != 3) g_mir.sel = 3;
+        else if ((kd & KEY_DUP) && g_mir.sel == 3) { g_mir.sel = 0; for (int i = 0; i < 3; i++) if (mir_modes[i] == g_mir.mode) g_mir.sel = i; }
+        g_mir.dirty = 1;
+    }
+    if (kd & KEY_A) { int r = mir_press(g_mir.sel, mode_out); if (r) return r; }
+    if ((kd & KEY_TOUCH) && tp) {
+        if (tp->py >= MIR_BY && tp->py < MIR_BY + MIR_BH)
+            for (int i = 0; i < 3; i++)
+                if (tp->px >= mir_btn_x(i) && tp->px < mir_btn_x(i) + 96) { g_mir.sel = i; g_mir.dirty = 1; int r = mir_press(i, mode_out); if (r) return r; }
+        if (tp->py >= MIR_SY && tp->py < MIR_SY + MIR_SH && tp->px >= 8 && tp->px < 312) return 1;
     }
     if (g_mir.sock < 0) return 0;
     /* circle pad: a small dead zone, then speed grows with the square of the push (fine aiming
@@ -8173,11 +8200,11 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
     g_mir.ax += fx; g_mir.ay += fy;
     int dx = (int)g_mir.ax, dy = (int)g_mir.ay;
     g_mir.ax -= dx; g_mir.ay -= dy;
-    int btn = ((kh & KEY_A) ? 1 : 0) | ((kh & KEY_B) ? 2 : 0);
+    int btn = ((kh & KEY_Y) ? 1 : 0) | ((kh & KEY_X) ? 2 : 0);
     int wheel = 0; u64 now = osGetTime();
-    if (kh & (KEY_DUP | KEY_DDOWN)) {
-        if ((kd & (KEY_DUP | KEY_DDOWN)) || now - g_mir.wheel_at > 90) {
-            wheel = (kh & KEY_DUP) ? 1 : -1; g_mir.wheel_at = now;
+    if ((kh & (KEY_L | KEY_R)) && (kh & (KEY_L | KEY_R)) != (KEY_L | KEY_R)) {   /* L+R is the lock */
+        if ((kd & (KEY_L | KEY_R)) || now - g_mir.wheel_at > 90) {
+            wheel = (kh & KEY_L) ? 1 : -1; g_mir.wheel_at = now;
         }
     }
     if (dx || dy || btn != g_mir.btn_sent || wheel) {
@@ -8192,7 +8219,7 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
 /* the bottom screen, drawn into the panel texture when something on it changed */
 static void mirror_prep(void) {
     if (!ui_tex_init()) return;
-    int sig = g_mir.mode * 7 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3;
+    int sig = g_mir.mode * 7 + g_mir.sel * 1000003 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3;
     if (!g_mir.dirty && sig == g_mir.drawn_sig) return;
     g_mir.dirty = 0; g_mir.drawn_sig = sig;
     ui_capture(1); g_panel_buf_ok = 0;
@@ -8204,16 +8231,18 @@ static void mirror_prep(void) {
     for (int i = 0; i < 3; i++) {
         int m = mir_modes[i], ok = m != 3 || g_mir.can_conv;
         ui_button(mir_btn_x(i), MIR_BY, 96, MIR_BH, ok ? lab[i] : "(no 2D->3D)", m == g_mir.mode, ok ? UI_NEON : UI_DIM);
+        if (g_mir.sel == i) ui_frame_round(mir_btn_x(i) - 3, MIR_BY - 3, 102, MIR_BH + 6, 8, UI_WHITE, 2);
     }
     char ln[80];
     if (g_mir.fps > 0) snprintf(ln, sizeof ln, "%.0f pictures a second   %.1f s held", g_mir.fps, g_mir.buf_s);
     else snprintf(ln, sizeof ln, "Waiting for the picture...");
-    ui_text(10, 132, 1, UI_INK, ln);
+    ui_text(10, 122, 1, UI_INK, ln);
     if (g_mir.mouse) {
-        ui_text(10, 156, 1, UI_DIM, "Circle pad: mouse    A: click");
-        ui_text(10, 170, 1, UI_DIM, "B: right-click    D-pad: scroll");
-    } else ui_text(10, 156, 1, UI_DIM, "Mouse control: Big Top on Windows only");
-    ui_text(10, 218, 1, UI_DIM, "X: stop mirroring        L+R: lock");
+        ui_text(10, 142, 1, UI_DIM, "Circle pad: mouse   Y: click   X: right");
+        ui_text(10, 156, 1, UI_DIM, "L / R: scroll   D-pad + A: buttons");
+    } else ui_text(10, 146, 1, UI_DIM, "Mouse control: Big Top on Windows only");
+    ui_button(8, MIR_SY, 304, MIR_SH, "STOP MIRRORING  (B)", 0, UI_RED);
+    if (g_mir.sel == 3) ui_frame_round(5, MIR_SY - 3, 310, MIR_SH + 6, 8, UI_WHITE, 2);
     panel_lock_toast();
     ui_tex_upload();
 }
