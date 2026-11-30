@@ -7177,13 +7177,13 @@ static void bt_setup(void) {
             char url[128]; bt_norm_url(in, url, sizeof url);
             msg_screen_nowait("BIG TOP SERVER", "Connecting...\n\nB: cancel");
             BtServer info;
-            char key[24] = "";
+            char key[40] = "";
             bt_set_key(!strcmp(url, c.url) ? c.key : "");   /* the same server again: its key */
             if (!strcmp(url, c.url)) snprintf(key, sizeof key, "%s", c.key);
             int ok = bt_ping(url, &info);
             /* from outside the home Big Top asks for its access key (Settings shows it) */
             for (int tries = 0; !ok && (bt_last_code() == 401) && tries < 3; tries++) {
-                char in2[24] = "";
+                char in2[40] = "";
                 if (!kbd_text("Access key (Big Top's Settings)", in2, sizeof in2)) break;
                 bt_set_key(in2); snprintf(key, sizeof key, "%s", in2);
                 msg_screen_nowait("BIG TOP SERVER", "Connecting...\n\nB: cancel");

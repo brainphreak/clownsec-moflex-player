@@ -11,7 +11,7 @@ typedef struct {
     char name[64];
     char id[24];         /* the server's own id: survives an address change */
     char client[32];     /* this console's id, for per-console watch progress */
-    char key[24];        /* remote access key ("" at home): Big Top asks for it from outside */
+    char key[40];        /* remote access key ("" at home): Big Top asks for it from outside */
 } BtCfg;
 int  bt_cfg_load(BtCfg *c);           /* 1 = a server is set up (also makes its key the one sent) */
 /* The access key every Big Top request carries ("" = none); bt_add_key appends it to a URL. */

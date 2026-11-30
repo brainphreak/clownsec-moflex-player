@@ -25,7 +25,7 @@
 
 static char g_err[200];
 const char *bt_error(void) { return g_err; }
-static char g_key[24];
+static char g_key[40];
 static long g_last_code;
 long bt_last_code(void) { return g_last_code; }
 void bt_set_key(const char *key) {
@@ -141,7 +141,7 @@ static long bt_req(const char *base, const char *client, const char *path, char 
     if (code == 401) snprintf(g_err, sizeof g_err, g_key[0] ? "Big Top didn't accept the access key.\nType it again: Big Top > server > ENTER ADDRESS."
                                                              : "Big Top needs its access key from outside\nthe home: Big Top > server > ENTER ADDRESS.");
     else if (code == 403) snprintf(g_err, sizeof g_err, "Big Top refused: remote access is off.\nTurn it on in Big Top's Settings at home.");
-    else if (code == 429) snprintf(g_err, sizeof g_err, "Too many wrong keys: Big Top shut this\nconnection out for 30 minutes.");
+    else if (code == 429) snprintf(g_err, sizeof g_err, "Too many wrong keys: Big Top shut this\nconnection out for 5 minutes.");
     else if (code >= 400) snprintf(g_err, sizeof g_err, "Big Top answered HTTP %ld.", code);
     *out = m.p;
     return code;
