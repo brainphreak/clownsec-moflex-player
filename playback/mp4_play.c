@@ -1456,7 +1456,8 @@ MoflexResult stream_play(const StreamSrc *src) {
     for (int n = 0; ; n++) {
         long long at;
         MoflexResult r = stream_play_once(&s, &at);
-        if (at < 0 || n >= 8 || !aptMainLoop()) return r;
+        if (at < 0 || (n >= 8 && !s.live) || !aptMainLoop()) return r;
+        mirror_keyboard();                /* mirroring: the keyboard was asked for (the picture is closed) */
         s.start_us = at;                  /* the format is saved; the new run reads it */
     }
 }

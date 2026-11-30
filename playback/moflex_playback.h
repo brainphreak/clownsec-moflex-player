@@ -57,6 +57,7 @@ void mirror_off(void);
 int  mirror_active(void);
 void mirror_set_mode(int fmt);
 void mirror_stats(float fps, float buffered_s);
+void mirror_keyboard(void);   /* between stream runs: the keyboard, if asked for (START / TYPE) */
 #include <3ds.h>
 int  mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out);   /* 1 stop, 2 mode */
 int  moflex_conv3d_get(void);   /* a saved "2D -> 3D" counts only while this is non-zero */
