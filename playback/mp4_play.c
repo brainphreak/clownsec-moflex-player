@@ -1099,6 +1099,13 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
         }
         if (osGetTime() - t_open > 30000) { snprintf(why, sizeof why, "The server sent no video for 30 seconds."); break; }
         hidScanInput();
+        if (src->live && mirror_active()) {   /* mirroring: switch modes (or stop) before the picture shows */
+            u32 lkd = hidKeysDown(), lkh = hidKeysHeld(); touchPosition ltp; hidTouchRead(&ltp);
+            int nm = 0, a = mirror_input(lkd, lkh, &ltp, &nm);
+            if (a == 1) { why[0] = 0; result = MOFLEX_QUIT_BACK; goto teardown_early; }
+            if (a == 2) { fmt = nm; kit_fmt_save(src->key, fmt); *restart_at = 0; why[0] = 0; goto teardown_early; }
+            if (lkd) { kit_draw(&gpu, img[0][0], img[0][1], is3d, title, 0, dur_us, 1); continue; }
+        }
         if (hidKeysDown() & KEY_B) { why[0] = 0; result = MOFLEX_QUIT_BACK; goto teardown_early; }
         gspWaitForVBlank();
     }

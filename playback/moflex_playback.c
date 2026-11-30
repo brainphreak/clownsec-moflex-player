@@ -2779,6 +2779,7 @@ static void g_panel_sw(C3D_RenderTarget *bot, const char *title, int64_t cur, in
  * The ring engine calls this in the spare refreshes BETWEEN film frames: done inside a present it
  * pushed that frame a refresh late on Old 3DS -- a small hitch every second, when the clock ticked. */
 static void mirror_prep(void);
+static void mirror_pointer(const C2D_Image *im, float x0, float y0, float zm);
 static void g_panel_prep(const char *title, int64_t cur, int64_t dur, int playing) {
     if (mirror_active()) { mirror_prep(); return; }   /* Big Top mirroring: its own screen */
     if (!ui_tex_init()) return;
@@ -6542,12 +6543,14 @@ static MoflexResult moflex_play_ring(const char *path) {
             r3_mask_edges(cmask, black);
             ring_sub_draw(&rst, stereo ? -sdep : 0, subcol, subout);
             ring_sub_draw(&rsb, stereo ? -sdep : 0, subcol, subout);
+            mirror_pointer(&r3_imgL[b], zox - cv, zoy, zm);
             C2D_TargetClear(topR, black); C2D_SceneBegin(topR);
             C2D_DrawImageAt(imR, zox + cv, zoy, 0, NULL, zm, zm);
             if (mix > 0.0f) C2D_DrawImageAt(r3_imgL[b], zox - cv, zoy, 0, &mixt, zm, zm);
             if (stereo && g_ghost) r3_ghost(imR, zox + cv, r3_imgL[b], zox - cv, zoy, zm);
             r3_mask_edges(cmask, black);
             ring_sub_draw(&rst, stereo ? sdep : 0, subcol, subout);
+            mirror_pointer(&imR, zox + cv, zoy, zm);
             ring_sub_draw(&rsb, stereo ? sdep : 0, subcol, subout);
             if (g_screen_off) { g_dark_sw(bot); g_panel_force = 1; }      /* dark: panel stale -> force on wake */
             else if (g_submenu) {                                         /* submenu: panel stale on exit */
@@ -8037,6 +8040,7 @@ void kit_draw(KitGpu *g, C2D_Image L, C2D_Image R, int is3d, const char *title,
     r3_mask_edges(cmask, black);
     ring_sub_draw(&g_kit_rst, stereo ? -sdep : 0, subcol, subout);
     ring_sub_draw(&g_kit_rsb, stereo ? -sdep : 0, subcol, subout);
+    mirror_pointer(&L, zox - cv, zoy, zm);
     C2D_TargetClear(g->topR, black); C2D_SceneBegin(g->topR);
     C2D_DrawImageAt(imR, zox + cv, zoy, 0, NULL, zm, zm);
     if (mix > 0.0f) C2D_DrawImageAt(L, zox - cv, zoy, 0, &mixt, zm, zm);
@@ -8044,6 +8048,7 @@ void kit_draw(KitGpu *g, C2D_Image L, C2D_Image R, int is3d, const char *title,
     r3_mask_edges(cmask, black);
     ring_sub_draw(&g_kit_rst, stereo ? sdep : 0, subcol, subout);
     ring_sub_draw(&g_kit_rsb, stereo ? sdep : 0, subcol, subout);
+    mirror_pointer(&imR, zox + cv, zoy, zm);
     if (g_screen_off) { g_dark_sw(g->bot); g_panel_force = 1; g_kit_tex_menu = 0; }
     else if (g_submenu) {
         if (g_kit_menu_dirty || !g_kit_tex_menu || g_lock_toast > 0 || (g_submenu == 5 && batt_sig() != g_batt_sig_drawn)) {
@@ -8103,6 +8108,7 @@ void moflex_subs_set(int on) { g_sub_on = !!on; }
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 static struct {
     int on, mouse, can_conv, mode;          /* mode: the fmt shown -- 0 2D, 3 2D->3D, 2 side by side */
@@ -8112,6 +8118,7 @@ static struct {
     char title[64]; float fps, buf_s; int drawn_sig; int dirty;
     int sel;                                /* the D-pad's button: 0..2 the modes, 3 Stop (A presses it) */
     char why[48];                           /* the mouse is off: why (shown) */
+    int px, py, sw, sh; u64 pos_at;         /* the computer's pointer (1/10000ths of its screen) */
     unsigned sent;                          /* packets sent (shown, so a dead link is visible) */
 } g_mir = { .sock = -1 };
 
@@ -8133,6 +8140,8 @@ void mirror_setup(const char *host, const char *token, int mouse, int can_conv, 
     }
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) { snprintf(g_mir.why, sizeof g_mir.why, "no network socket"); return; }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);   /* the pointer's place: read when it's there */
+    g_mir.px = g_mir.py = -1;
     g_mir.sock = s; g_mir.mouse = 1;
     snprintf(g_mir.token, sizeof g_mir.token, "%s", token);
 }
@@ -8214,7 +8223,17 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
             wheel = (kh & KEY_L) ? 1 : -1; g_mir.wheel_at = now;
         }
     }
-    if (dx || dy || btn != g_mir.btn_sent || wheel) {
+    {   /* Big Top answers each packet with where the pointer is */
+        char rb[96];
+        for (int k = 0; k < 8; k++) {
+            int n = recvfrom(g_mir.sock, rb, sizeof rb - 1, 0, NULL, NULL);
+            if (n <= 0) break;
+            rb[n] = 0; int x, y, w = 0, h = 0;
+            if (sscanf(rb, "BTPOS %d %d %d %d", &x, &y, &w, &h) >= 2) { g_mir.px = x; g_mir.py = y; if (w > 0) { g_mir.sw = w; g_mir.sh = h; } g_mir.pos_at = now; }
+        }
+    }
+    /* a tenth of a second at most between packets, moving or not, so the pointer stays current */
+    if (dx || dy || btn != g_mir.btn_sent || wheel || now - g_mir.sent_at >= 100) {
         char p[96];
         int n = snprintf(p, sizeof p, "BTIN %s %d %d %d %d", g_mir.token, dx, dy, btn, wheel);
         if (sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to) == n) g_mir.sent++;
@@ -8253,4 +8272,21 @@ static void mirror_prep(void) {
     if (g_mir.sel == 3) ui_frame_round(5, MIR_SY - 3, 310, MIR_SH + 6, 8, UI_WHITE, 2);
     panel_lock_toast();
     ui_tex_upload();
+}
+
+/* The computer's pointer, drawn by the 3DS over the picture (x0, y0: where the picture image is
+ * drawn, zm its scale): Windows hides its own when no mouse is plugged in, and a 4K pointer is
+ * three pixels on a 3DS. Not in side-by-side mode (each eye is half the screen). */
+static void mirror_pointer(const C2D_Image *im, float x0, float y0, float zm) {
+    if (!g_mir.on || g_mir.sock < 0 || g_mir.mode == 1 || g_mir.mode == 2 || g_mir.px < 0 || g_mir.py < 0 || !im || !im->subtex) return;
+    if (osGetTime() - g_mir.pos_at > 3000) return;
+    float iw = im->subtex->width * zm, ih = im->subtex->height * zm, cw = iw, ch = ih;
+    if (g_mir.sw > 0 && g_mir.sh > 0) {         /* the screen's picture inside the image (black bars around) */
+        float a = (float)g_mir.sw / g_mir.sh;
+        if (iw / ih > a) cw = ih * a; else ch = iw / a;
+    }
+    float x = x0 + (iw - cw) / 2 + g_mir.px / 10000.0f * cw, y = y0 + (ih - ch) / 2 + g_mir.py / 10000.0f * ch;
+    u32 k = C2D_Color32(0, 0, 0, 255), w = C2D_Color32(255, 255, 255, 255);
+    C2D_DrawTriangle(x - 1, y - 2, k, x - 1, y + 16, k, x + 12, y + 12, k, 0);   /* outline */
+    C2D_DrawTriangle(x, y, w, x, y + 13, w, x + 9, y + 10, w, 0);
 }
