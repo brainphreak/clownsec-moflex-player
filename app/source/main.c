@@ -7302,8 +7302,11 @@ static MoflexResult bt_stream_play(const BtCfg *c, const BtItem *it, const char 
     {   int saved = moflex_fmt_load_key(key); if (saved >= 0 && (saved != 3 || moflex_conv3d_get())) fmt = saved; }
     p.is3d = fmt != 0;
     /* subtitles: the text tracks (sidecar files + the file's own), then the picture ones */
-    msg_screen_nowait(title, "Getting subtitles...\n(B: start without them)");
-    int ns = bt_subs(c, it->id, p.subs, 16);
+    int ns = 0;
+    if (!it->live) {                                      /* mirroring has none */
+        msg_screen_nowait(title, "Getting subtitles...\n(B: start without them)");
+        ns = bt_subs(c, it->id, p.subs, 16);
+    }
     p.ntext = ns > 0 ? ns : 0;
     for (int i = 0; i < p.ntext; i++)
         snprintf(p.sname[i], sizeof p.sname[i], "%.36s%s [%s]", p.subs[i].label[0] ? p.subs[i].label : "Default",
@@ -7325,7 +7328,7 @@ static MoflexResult bt_stream_play(const BtCfg *c, const BtItem *it, const char 
         int fl = bts_apply(&p, pick, subfile, sizeof subfile);
         if (fl & STREAM_SUB_BURN) { burnable = 1; p.burn = subs_on; }
     }
-    msg_screen_nowait(title, "Starting the video...\n(the screen stays dark until it\narrives)");
+    msg_screen_nowait(title, it->live ? "Starting the screen..." : "Starting the video...\n(the screen stays dark until it\narrives)");
     StreamSrc s = { &p, title, key, dur_ms * 1000, start, fmt,
                     bts_open, bts_close, bts_report, bts_error, subfile,
                     burnable, subs_on, bts_set_burn,
@@ -7398,7 +7401,7 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     /* subtitle files beside the video on the server: into moviedata/ under the video's name, where
      * the player looks for a movie's subtitles -- the default track (or the preferred language)
      * as "<name>.srt" so it loads by itself, the rest labelled for CC > Load subtitle file... */
-    {   BtSub subs[16]; int ns = bt_subs(c, it->id, subs, 16);
+    {   BtSub subs[16]; int ns = it->live ? 0 : bt_subs(c, it->id, subs, 16);
         if (ns > 0) {
             msg_screen_nowait(title, "Getting subtitles...\n(B: start without them)");
             const char *bn = strrchr(path, '/'); bn = bn ? bn + 1 : path;
