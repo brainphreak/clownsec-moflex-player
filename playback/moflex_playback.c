@@ -8111,6 +8111,8 @@ static struct {
     int btn_sent; u64 wheel_at, sent_at;
     char title[64]; float fps, buf_s; int drawn_sig; int dirty;
     int sel;                                /* the D-pad's button: 0..2 the modes, 3 Stop (A presses it) */
+    char why[48];                           /* the mouse is off: why (shown) */
+    unsigned sent;                          /* packets sent (shown, so a dead link is visible) */
 } g_mir = { .sock = -1 };
 
 static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
@@ -8118,14 +8120,19 @@ void mirror_setup(const char *host, const char *token, int mouse, int can_conv, 
     mirror_off();
     g_mir.on = 1; g_mir.can_conv = can_conv; g_mir.mouse = 0; g_mir.dirty = 1; g_mir.drawn_sig = -1;
     snprintf(g_mir.title, sizeof g_mir.title, "%s", title ? title : "");
-    if (!mouse || !token || !token[0] || !host || !host[0]) return;
-    struct hostent *he = gethostbyname(host);
-    if (!he || !he->h_addr_list[0]) return;
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return;
+    if (!mouse) { snprintf(g_mir.why, sizeof g_mir.why, "Big Top on Windows only"); return; }
+    if (!token || !token[0]) { snprintf(g_mir.why, sizeof g_mir.why, "no input code from Big Top"); return; }
+    if (!host || !host[0]) { snprintf(g_mir.why, sizeof g_mir.why, "no server address"); return; }
     memset(&g_mir.to, 0, sizeof g_mir.to);
     g_mir.to.sin_family = AF_INET; g_mir.to.sin_port = htons(32501);
-    memcpy(&g_mir.to.sin_addr, he->h_addr_list[0], 4);
+    /* a numbered address as it is (the 3DS's name lookup doesn't take "10.0.0.78"), else a name */
+    if (!inet_aton(host, &g_mir.to.sin_addr)) {
+        struct hostent *he = gethostbyname(host);
+        if (!he || !he->h_addr_list[0]) { snprintf(g_mir.why, sizeof g_mir.why, "can't find %.30s", host); return; }
+        memcpy(&g_mir.to.sin_addr, he->h_addr_list[0], 4);
+    }
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) { snprintf(g_mir.why, sizeof g_mir.why, "no network socket"); return; }
     g_mir.sock = s; g_mir.mouse = 1;
     snprintf(g_mir.token, sizeof g_mir.token, "%s", token);
 }
@@ -8210,7 +8217,8 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
     if (dx || dy || btn != g_mir.btn_sent || wheel) {
         char p[96];
         int n = snprintf(p, sizeof p, "BTIN %s %d %d %d %d", g_mir.token, dx, dy, btn, wheel);
-        sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+        if (sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to) == n) g_mir.sent++;
+        else snprintf(g_mir.why, sizeof g_mir.why, "sending failed");
         g_mir.btn_sent = btn; g_mir.sent_at = now;
     }
     return 0;
@@ -8219,7 +8227,7 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
 /* the bottom screen, drawn into the panel texture when something on it changed */
 static void mirror_prep(void) {
     if (!ui_tex_init()) return;
-    int sig = g_mir.mode * 7 + g_mir.sel * 1000003 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3;
+    int sig = (int)(g_mir.sent / 30) * 7919 + (g_mir.why[0] ? 3331 : 0) + g_mir.mode * 7 + g_mir.sel * 1000003 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3;
     if (!g_mir.dirty && sig == g_mir.drawn_sig) return;
     g_mir.dirty = 0; g_mir.drawn_sig = sig;
     ui_capture(1); g_panel_buf_ok = 0;
@@ -8237,10 +8245,10 @@ static void mirror_prep(void) {
     if (g_mir.fps > 0) snprintf(ln, sizeof ln, "%.0f pictures a second   %.1f s held", g_mir.fps, g_mir.buf_s);
     else snprintf(ln, sizeof ln, "Waiting for the picture...");
     ui_text(10, 122, 1, UI_INK, ln);
-    if (g_mir.mouse) {
+    if (g_mir.mouse && !g_mir.why[0]) {
         ui_text(10, 142, 1, UI_DIM, "Circle pad: mouse   Y: click   X: right");
         ui_text(10, 156, 1, UI_DIM, "L / R: scroll   D-pad + A: buttons");
-    } else ui_text(10, 146, 1, UI_DIM, "Mouse control: Big Top on Windows only");
+    } else { char m[80]; snprintf(m, sizeof m, "Mouse off: %s", g_mir.why[0] ? g_mir.why : "Big Top on Windows only"); ui_text(10, 146, 1, UI_DIM, m); }
     ui_button(8, MIR_SY, 304, MIR_SH, "STOP MIRRORING  (B)", 0, UI_RED);
     if (g_mir.sel == 3) ui_frame_round(5, MIR_SY - 3, 310, MIR_SH + 6, 8, UI_WHITE, 2);
     panel_lock_toast();
