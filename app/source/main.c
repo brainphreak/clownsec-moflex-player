@@ -597,8 +597,9 @@ static int confirm(const char *prompt) {
 
 /* Generic two-button modal: d-pad moves the highlight, A activates it, B backs out.
  * body may contain '\n' line breaks. Returns 0 (left button), 1 (right), or -1 on B. */
-static int prompt2(const char *title, const char *body, const char *lbl0, const char *lbl1) {
-    int redraw = 1, tdown = 0, tx0 = 0, ty0 = 0, psel = 0;
+/* prompt2d: prompt2 with button def (0 / 1) highlighted to start */
+static int prompt2d(const char *title, const char *body, const char *lbl0, const char *lbl1, int def) {
+    int redraw = 1, tdown = 0, tx0 = 0, ty0 = 0, psel = def ? 1 : 0;
     int bw = 116, bh = 36, by = 158, x0 = 30, x1 = UI_W - 30 - bw;
     while (aptMainLoop()) {
         hidScanInput();
@@ -631,6 +632,9 @@ static int prompt2(const char *title, const char *body, const char *lbl0, const 
         gfxFlushBuffers(); gfxSwapBuffers(); gspWaitForVBlank();
     }
     return -1;
+}
+static int prompt2(const char *title, const char *body, const char *lbl0, const char *lbl1) {
+    return prompt2d(title, body, lbl0, lbl1, 0);
 }
 
 /* Pre-played movie: ask whether to resume at the saved time or start fresh.
@@ -7374,13 +7378,14 @@ static int bt_play(const BtCfg *c, const BtItem *it, const char *title) {
         mirror_off();
         return r;
     }
-    if (cl == 1) {   /* offered: ask once per video (VIDEO > Format changes it later) */
+    if (cl == 1) {   /* offered: ask every time, last time's answer highlighted (asking only once
+                      * locked the video to its first answer -- VIDEO > Format was the only way out) */
         char key[48]; snprintf(key, sizeof key, "bigtop:%s", it->id);
-        if (moflex_fmt_load_key(key) < 0) {
-            int a = prompt2(title, "Big Top can turn this 2D video\ninto 3D while it plays.", "PLAY IN 3D", "PLAY IN 2D");
-            if (a < 0) return 0;
-            moflex_fmt_save_key(key, a == 0 ? 3 : 0);
-        }
+        int was = moflex_fmt_load_key(key);
+        int a = prompt2d(title, "Big Top can turn this 2D video\ninto 3D while it plays.", "PLAY IN 3D", "PLAY IN 2D",
+                         was == 0 ? 1 : 0);
+        if (a < 0) return 0;
+        moflex_fmt_save_key(key, a == 0 ? 3 : 0);
     }
     moflex_conv3d_set(cl);
     int r = bt_play_(c, it, title);
