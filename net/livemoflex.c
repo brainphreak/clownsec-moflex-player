@@ -33,8 +33,13 @@ static int start(LiveMoflex *lm, int64_t t_us) {
     if (lm->hs) { hs_close(lm->hs); lm->hs = NULL; }
     char u[600];
     snprintf(u, sizeof u, "%s%cat=%lld", lm->url, strchr(lm->url, '?') ? '&' : '?', (long long)(t_us / 1000));
-    /* the system core, like the Big Top file reader: the decoder owns the app core */
-    lm->hs = hs_open_core(u, NULL, LIVE_RING, 1);
+    /* the system core, like the Big Top file reader: the decoder owns the app core. Above the
+     * film's reader thread there (0x18): the app gets ~30% of that core, and at the lowest priority
+     * the download only ran once the reader and the audio were done -- an Old 3DS playing live 3D
+     * (more for the reader to do) left the stream sitting in the network buffers, reads waited up
+     * to a second and the picture ran at ~5 a second. It waits on the network nearly all the time,
+     * so running first costs nothing; what arrives goes straight into the ring. */
+    lm->hs = hs_open_core_prio(u, NULL, LIVE_RING, 1, 0x17);
     lm->base = 0; lm->len = 0; lm->pos = 0; lm->t0 = t_us;
     return lm->hs != NULL;
 }

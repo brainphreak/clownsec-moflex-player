@@ -7566,7 +7566,9 @@ MoflexResult moflex_play(const char *path) {
 }
 static MoflexResult moflex_play_(const char *path) {
     int is3d = 0;
-    FILE *f = media_fopen(path);
+    /* (the 3D probe below is unused by the ring; for Big Top mirroring it opened the live stream an
+     * extra time -- an encoder restart and up to 2 s of reading -- so mirroring skips it) */
+    FILE *f = g_live_mode ? NULL : media_fopen(path);
     if (f) {
         MfxDemux *m = (MfxDemux *)malloc(sizeof *m);
         if (m) {

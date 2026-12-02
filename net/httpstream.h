@@ -24,6 +24,8 @@ int    hs_curl_rc(HttpStream *s);       /* curl result once the transfer ended *
 long   hs_http(HttpStream *s);          /* HTTP status once known, else 0 */
 unsigned long long hs_total(HttpStream *s);   /* body bytes received so far */
 long long hs_t0(HttpStream *s);                /* Big Top Game mode: the stream's time 0 (Unix ms), else 0 */
+/* hs_open_core with the worker at priority prio (lower = more urgent; hs_open_core uses 0x3F) */
+HttpStream *hs_open_core_prio(const char *url, const char *const *headers, size_t ring_bytes, int core, int prio);
 void   hs_close(HttpStream *s);         /* abort + join + free */
 
 #endif
