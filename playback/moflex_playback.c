@@ -8134,6 +8134,11 @@ static struct {
     Thread th; volatile int th_quit;
     u64 in_at, hold_at;                     /* the last pass, and since when the stick is held out */
     int game;                               /* GAME button: least delay (New 3DS) */
+    /* PAD: the 3DS as an Xbox 360 controller (Big Top's virtual pad); the loop fills these (lk),
+     * the mouse thread sends them 60 times a second */
+    int pad, pad_sent;                      /* on; the thread has told Big Top it's on */
+    u16 pbtn; u8 plt, prt; s16 plx, ply, prx, pry;
+    u64 pad_err_at;
 } g_mir = { .sock = -1 };
 
 static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
@@ -8144,10 +8149,33 @@ static void mir_pos(const char *rb, u64 now) {
 /* the mouse thread: about 60 times a second, what the loop gathered goes to Big Top (at least every
  * tenth of a second while the mouse is on, so the pointer's place stays current), and Big Top's
  * answers -- where the pointer is -- are read */
+static void mir_note(const char *t);
 static void mir_thread(void *arg) {
     (void)arg;
     while (!g_mir.th_quit) {
         svcSleepThread(16 * 1000000LL);
+        if (g_mir.pad || g_mir.pad_sent) {   /* the controller: its whole state, every pass */
+            LightLock_Lock(&g_mir.lk);
+            int on = g_mir.pad; u16 b = g_mir.pbtn; int lt = g_mir.plt, rt = g_mir.prt;
+            int lx = g_mir.plx, ly = g_mir.ply, rx = g_mir.prx, ry = g_mir.pry;
+            LightLock_Unlock(&g_mir.lk);
+            char p[128], rb[128];
+            int n = on ? snprintf(p, sizeof p, "BTPAD %s %u %d %d %d %d %d %d", g_mir.token, b, lt, rt, lx, ly, rx, ry)
+                       : snprintf(p, sizeof p, "BTPAD %s off", g_mir.token);
+            LightLock_Lock(&g_mir.sk);
+            sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+            for (int k = 0; k < 8; k++) {
+                int r = recvfrom(g_mir.sock, rb, sizeof rb - 1, 0, NULL, NULL);
+                if (r <= 0) break;
+                rb[r] = 0;
+                if (!strncmp(rb, "BTPADERR ", 9) && osGetTime() - g_mir.pad_err_at > 4000) {
+                    g_mir.pad_err_at = osGetTime(); mir_note(rb + 9);
+                }
+            }
+            LightLock_Unlock(&g_mir.sk);
+            g_mir.pad_sent = on;
+            if (on) continue;
+        }
         LightLock_Lock(&g_mir.lk);
         int dx = g_mir.acc_dx, dy = g_mir.acc_dy, wheel = g_mir.acc_wheel, btn = g_mir.btn_now;
         g_mir.acc_dx = g_mir.acc_dy = g_mir.acc_wheel = 0;
@@ -8200,6 +8228,10 @@ void mirror_setup(const char *host, const char *token, int mouse, int can_conv, 
 }
 void mirror_off(void) {
     if (g_mir.th) { g_mir.th_quit = 1; threadJoin(g_mir.th, 2000000000ULL); threadFree(g_mir.th); g_mir.th = NULL; }
+    if (g_mir.sock >= 0 && (g_mir.pad || g_mir.pad_sent)) {   /* unplug the virtual controller */
+        char p[96]; int n = snprintf(p, sizeof p, "BTPAD %s off", g_mir.token);
+        sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+    }
     if (g_mir.sock >= 0) {
         if (g_mir.btn_sent) {                 /* never leave a button held down on the computer */
             char p[96]; int n = snprintf(p, sizeof p, "BTIN %s 0 0 0 0", g_mir.token);
@@ -8231,10 +8263,10 @@ static int mir_btn_x(int i) { return 8 + i * 104; }
 static int mir_key_x(int i) { return 8 + i * 61; }
 static const char *const mir_key_lab[MIR_NKEYS] = { "TYPE", "ENTER", "BKSP", "TAB", "ESC" };
 static const char *const mir_key_name[MIR_NKEYS] = { NULL, "enter", "backspace", "tab", "esc" };
-#define MIR_MW 92           /* the bottom row: MOUSE on/off, GAME on/off, then Stop */
-#define MIR_GX (8 + MIR_MW + 6)
-#define MIR_STX (MIR_GX + MIR_MW + 6)
-#define MIR_STW (312 - MIR_STX)
+#define MIR_B2W 71          /* the bottom row: MOUSE, GAME, PAD (each on/off), then STOP */
+static int mir_b2_x(int i) { return 8 + i * 77; }
+#define MIR_PY 150          /* the controller screen: L3 / R3 / GUIDE (held while touched) */
+#define MIR_PH 34
 
 static void mir_note(const char *t) { snprintf(g_mir.note, sizeof g_mir.note, "%s", t); g_mir.note_at = osGetTime(); g_mir.dirty = 1; }
 
@@ -8294,7 +8326,12 @@ void mirror_keyboard(void) {
  * Like every other screen: B goes back (stops), the D-pad picks a button, A presses it. The mouse
  * is the circle pad, Y the left button (on the left), X the right; L / R scroll. */
 static int mir_press(int row, int i, int *mode_out) {
-    if (row == 2 && i == 2) return 1;
+    if (row == 2 && i == 3) return 1;
+    if (row == 2 && i == 2) {   /* PAD: every button to the computer's virtual Xbox controller */
+        if (!g_mir.mouse) { mir_note("The controller needs Big Top on Windows"); return 0; }
+        g_mir.pad = 1; g_mir.dirty = 1;
+        return 0;
+    }
     if (row == 2 && i == 1) {   /* GAME: the picture re-opened with the least delay, or as before */
         bool isn = false; APT_CheckNew3DS(&isn);
         if (!isn) { mir_note("Game mode needs a New 3DS"); return 0; }
@@ -8317,8 +8354,52 @@ static int mir_press(int row, int i, int *mode_out) {
     if ((m == 3 && !g_mir.can_conv) || m == g_mir.mode) return 0;
     *mode_out = m; return 2;
 }
+static int mir_in(const touchPosition *tp, int x, int y, int w, int h) {
+    return tp && tp->px >= x && tp->px < x + w && tp->py >= y && tp->py < y + h;
+}
+static s16 mir_axis(int v, int full) {   /* a stick reading -> -32767..32767, a small dead zone */
+    if (v > -10 && v < 10) return 0;
+    int r = v * 32767 / full;
+    return (s16)(r > 32767 ? 32767 : r < -32767 ? -32767 : r);
+}
 int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
     if (!g_mir.on) return 0;
+    if (g_mir.pad) {
+        /* the controller: every button is the pad's (B too -- the touch screen is the way out).
+         * Placed as on an Xbox pad: 3DS B/A/Y/X = Xbox A/B/X/Y. */
+        if ((kd & KEY_TOUCH) && mir_in(tp, 8, MIR_SY, 304, MIR_SH)) {
+            g_mir.pad = 0; g_mir.dirty = 1;
+            LightLock_Lock(&g_mir.lk);
+            g_mir.pbtn = 0; g_mir.plt = g_mir.prt = 0; g_mir.plx = g_mir.ply = g_mir.prx = g_mir.pry = 0;
+            LightLock_Unlock(&g_mir.lk);
+            return 0;
+        }
+        u16 b = 0;
+        if (kh & KEY_DUP) b |= 0x0001;
+        if (kh & KEY_DDOWN) b |= 0x0002;
+        if (kh & KEY_DLEFT) b |= 0x0004;
+        if (kh & KEY_DRIGHT) b |= 0x0008;
+        if (kh & KEY_START) b |= 0x0010;
+        if (kh & KEY_SELECT) b |= 0x0020;
+        if (kh & KEY_L) b |= 0x0100;
+        if (kh & KEY_R) b |= 0x0200;
+        if (kh & KEY_B) b |= 0x1000;
+        if (kh & KEY_A) b |= 0x2000;
+        if (kh & KEY_Y) b |= 0x4000;
+        if (kh & KEY_X) b |= 0x8000;
+        if (kh & KEY_TOUCH) {
+            if (mir_in(tp, 8, MIR_PY, 96, MIR_PH)) b |= 0x0040;     /* L3 */
+            if (mir_in(tp, 112, MIR_PY, 96, MIR_PH)) b |= 0x0080;   /* R3 */
+            if (mir_in(tp, 216, MIR_PY, 96, MIR_PH)) b |= 0x0400;   /* GUIDE */
+        }
+        circlePosition cp, cs; hidCircleRead(&cp); hidCstickRead(&cs);   /* (no C-stick: zero) */
+        LightLock_Lock(&g_mir.lk);
+        g_mir.pbtn = b; g_mir.plt = (kh & KEY_ZL) ? 255 : 0; g_mir.prt = (kh & KEY_ZR) ? 255 : 0;
+        g_mir.plx = mir_axis(cp.dx, 150); g_mir.ply = mir_axis(cp.dy, 150);
+        g_mir.prx = mir_axis(cs.dx, 146); g_mir.pry = mir_axis(cs.dy, 146);
+        LightLock_Unlock(&g_mir.lk);
+        return 0;
+    }
     if (kd & KEY_B) return 1;
     if (kd & KEY_START) { int r = mir_press(1, 0, mode_out); if (r) return r; }   /* the keyboard */
     if (kd & (KEY_DLEFT | KEY_DRIGHT)) {
@@ -8329,13 +8410,13 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
                 if (mir_modes[g_mir.col] != 3 || g_mir.can_conv) break;
             }
         else if (g_mir.row == 1) g_mir.col = (g_mir.col + d + MIR_NKEYS) % MIR_NKEYS;
-        else g_mir.col = (g_mir.col + d + 3) % 3;
+        else g_mir.col = (g_mir.col + d + 4) % 4;
         g_mir.dirty = 1;
     }
     if (kd & (KEY_DUP | KEY_DDOWN)) {               /* modes, keys, Stop: top to bottom */
         int r = g_mir.row + ((kd & KEY_DDOWN) ? 1 : -1);
         if (r >= 0 && r <= 2 && r != g_mir.row) {
-            g_mir.row = r; g_mir.col = r == 2 ? 2 : 0;   /* the bottom row starts on Stop, as before */
+            g_mir.row = r; g_mir.col = r == 2 ? 3 : 0;   /* the bottom row starts on Stop, as before */
             if (r == 0) for (int i = 0; i < 3; i++) if (mir_modes[i] == g_mir.mode) g_mir.col = i;
         }
         g_mir.dirty = 1;
@@ -8348,11 +8429,12 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
         if (tp->py >= MIR_KY && tp->py < MIR_KY + MIR_KH)
             for (int i = 0; i < MIR_NKEYS; i++)
                 if (tp->px >= mir_key_x(i) && tp->px < mir_key_x(i) + 57) { g_mir.row = 1; g_mir.col = i; g_mir.dirty = 1; int r = mir_press(1, i, mode_out); if (r) return r; }
-        if (tp->py >= MIR_SY && tp->py < MIR_SY + MIR_SH) {
-            if (tp->px >= 8 && tp->px < 8 + MIR_MW) { g_mir.row = 2; g_mir.col = 0; int r = mir_press(2, 0, mode_out); if (r) return r; }
-            if (tp->px >= MIR_GX && tp->px < MIR_GX + MIR_MW) { g_mir.row = 2; g_mir.col = 1; int r = mir_press(2, 1, mode_out); if (r) return r; }
-            if (tp->px >= MIR_STX && tp->px < 312) return 1;
-        }
+        if (tp->py >= MIR_SY && tp->py < MIR_SY + MIR_SH)
+            for (int i = 0; i < 4; i++)
+                if (tp->px >= mir_b2_x(i) && tp->px < mir_b2_x(i) + MIR_B2W) {
+                    g_mir.row = 2; g_mir.col = i; g_mir.dirty = 1;
+                    int r = mir_press(2, i, mode_out); if (r) return r;
+                }
     }
     if (g_mir.sock < 0 || !g_mir.show) return 0;
     /* circle pad: per second, not per pass of the loop (the loop's rate varies -- that made it fly
@@ -8393,12 +8475,29 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
 static void mirror_prep(void) {
     if (!ui_tex_init()) return;
     int note = g_mir.note[0] && osGetTime() - g_mir.note_at < 3000;
-    int sig = (int)(g_mir.sent / 30) * 7919 + (g_mir.why[0] ? 3331 : 0) + g_mir.mode * 7 + (g_mir.row * 8 + g_mir.col) * 1000003 + note * 77 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3 + g_mir.show * 13 + g_mir.game * 29;
+    int sig = (int)(g_mir.sent / 30) * 7919 + (g_mir.why[0] ? 3331 : 0) + g_mir.mode * 7 + (g_mir.row * 8 + g_mir.col) * 1000003 + note * 77 + (int)(g_mir.fps + 0.5f) * 101 + (int)(g_mir.buf_s * 10 + 0.5f) * 10007 + g_lock_toast * 3 + g_mir.show * 13 + g_mir.game * 29 + g_mir.pad * 31;
     if (!g_mir.dirty && sig == g_mir.drawn_sig) return;
     g_mir.dirty = 0; g_mir.drawn_sig = sig;
     ui_capture(1); g_panel_buf_ok = 0;
     ui_begin(GFX_BOTTOM);
     ui_clear(UI_BG);
+    if (g_mir.pad) {   /* the controller screen */
+        ui_text(10, 8, 2, UI_INK, "CONTROLLER");
+        ui_text(10, 34, 1, UI_DIM, "The 3DS is an Xbox controller on the computer");
+        ui_text(10, 56, 1, UI_INK, "B A Y X: Xbox A B X Y    L R: bumpers");
+        ui_text(10, 72, 1, UI_INK, "ZL ZR: triggers    Circle Pad: left stick");
+        ui_text(10, 88, 1, UI_INK, "C-stick: right stick    D-pad: D-pad");
+        ui_text(10, 104, 1, UI_INK, "START: Start    SELECT: Back");
+        if (note) ui_text(10, 126, 1, UI_NEON, g_mir.note);
+        else ui_text(10, 126, 1, UI_DIM, "Hold these on the screen:");
+        ui_button(8, MIR_PY, 96, MIR_PH, "L3", 0, UI_NEON);
+        ui_button(112, MIR_PY, 96, MIR_PH, "R3", 0, UI_NEON);
+        ui_button(216, MIR_PY, 96, MIR_PH, "GUIDE", 0, UI_NEON);
+        ui_button(8, MIR_SY, 304, MIR_SH, "TAP HERE TO LEAVE THE CONTROLLER", 0, UI_RED);
+        panel_lock_toast();
+        ui_tex_upload();
+        return;
+    }
     ui_text(10, 8, 2, UI_INK, "MIRRORING");
     {   char t[48]; snprintf(t, sizeof t, "%.38s", g_mir.title); ui_text(10, 34, 1, UI_DIM, t); }
     static const char *lab[3] = { "2D", "2D -> 3D", "SBS 3D" };
@@ -8423,12 +8522,13 @@ static void mirror_prep(void) {
         ui_text(10, 162, 1, UI_DIM, "Circle pad: mouse  Y: click  X: right");
         ui_text(10, 175, 1, UI_DIM, "L / R: scroll  START: keyboard");
     } else { char m[80]; snprintf(m, sizeof m, "Pointer shown; no control: %s", g_mir.why[0] ? g_mir.why : "Big Top on Windows only"); ui_text(10, 166, 1, UI_DIM, m); }
-    ui_button(8, MIR_SY, MIR_MW, MIR_SH, g_mir.show ? "MOUSE: ON" : "MOUSE: OFF", g_mir.show, UI_NEON);
-    if (g_mir.row == 2 && g_mir.col == 0) ui_frame_round(5, MIR_SY - 3, MIR_MW + 6, MIR_SH + 6, 8, UI_WHITE, 2);
-    ui_button(MIR_GX, MIR_SY, MIR_MW, MIR_SH, g_mir.game ? "GAME: ON" : "GAME: OFF", g_mir.game, UI_NEON);
-    if (g_mir.row == 2 && g_mir.col == 1) ui_frame_round(MIR_GX - 3, MIR_SY - 3, MIR_MW + 6, MIR_SH + 6, 8, UI_WHITE, 2);
-    ui_button(MIR_STX, MIR_SY, MIR_STW, MIR_SH, "STOP (B)", 0, UI_RED);
-    if (g_mir.row == 2 && g_mir.col == 2) ui_frame_round(MIR_STX - 3, MIR_SY - 3, MIR_STW + 6, MIR_SH + 6, 8, UI_WHITE, 2);
+    {   static const char *const lab2[4] = { "MOUSE", "GAME", "PAD", "STOP (B)" };
+        int on2[4] = { g_mir.show, g_mir.game, g_mir.pad, 0 };
+        for (int i = 0; i < 4; i++) {
+            ui_button(mir_b2_x(i), MIR_SY, MIR_B2W, MIR_SH, lab2[i], on2[i], i == 3 ? UI_RED : UI_NEON);
+            if (g_mir.row == 2 && g_mir.col == i) ui_frame_round(mir_b2_x(i) - 3, MIR_SY - 3, MIR_B2W + 6, MIR_SH + 6, 8, UI_WHITE, 2);
+        }
+    }
     panel_lock_toast();
     ui_tex_upload();
 }
