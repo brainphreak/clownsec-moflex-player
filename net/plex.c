@@ -27,14 +27,16 @@ static int dbg_on(void) {
     if (on < 0) { FILE *m = fopen("sdmc:/moflex_player/debug_on.txt", "rb"); on = m ? 1 : 0; if (m) fclose(m); }
     return on;
 }
-#define PLEX_LOG "sdmc:/moflex_player/plex_log.txt"
+#define PLEX_LOG "sdmc:/moflex_player/stream_log.txt"   /* Plex and Big Top streams */
 static int g_log_on = 0; static u64 g_log_t0 = 0;
-void plex_log_begin(const char *what) {
-    if (!dbg_on()) return;
+static void log_begin(const char *what);
+void plex_log_begin(const char *what) { if (dbg_on()) log_begin(what); }
+void stream_log_begin(const char *what) { log_begin(what); }   /* Big Top: always (the file is rewritten each play) */
+static void log_begin(const char *what) {
     mkdir("sdmc:/moflex_player", 0777);
     FILE *f = fopen(PLEX_LOG, "wb"); if (!f) return;
 #ifdef BUILD_TAG
-    fprintf(f, "Clownsec player %s -- Plex log\n", BUILD_TAG);
+    fprintf(f, "Clownsec player %s -- stream log\n", BUILD_TAG);
 #endif
     fprintf(f, "%s\n", what);
     fclose(f);

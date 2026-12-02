@@ -1142,6 +1142,8 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
     int want_seek = 0; int64_t seek_to = 0;
     int dirty = 1, dirty2 = 0, last_sec = -1, drops = 0;
     u64 behind_since = 0, last_report = osGetTime();
+    /* every 2 s into the stream log: what arrived, what was decoded and shown, and the clock */
+    int st_shown = 0, st_dec = 0, st_drops = 0; u64 st_t0 = osGetTime(), st_bytes = 0;
 
     while (!quit && aptMainLoop()) {
         hidScanInput();
@@ -1327,6 +1329,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 pump_stream_audio();
                 if (consumed) { fed_pass++; if (gate) gate_fed++; }
                 if (r) gate_fed = 0;
+                if (r) st_dec++;
                 if (r && g_ftn > 0) { g_pq[g_pq_n].cts = ft_pop_min(); g_ft_pop++; g_pq[g_pq_n].slot = r - 1; g_pq_n++; }
                 else if (r) g_ft_dry++;
                 else if (!consumed) break;
@@ -1398,6 +1401,16 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 else if (fast && sp < 450000) { fast = 0; ndspChnSetRate(0, (float)g_aac.rate); }
             } else fast = 0;
         }
+        if (newframe) st_shown++;
+        if (osGetTime() - st_t0 >= 2000) {
+            u64 tn = osGetTime(), by = hs ? hs_total(hs) : 0;
+            float sec = (tn - st_t0) / 1000.0f;
+            plex_log("stats: shown %.1f/s decoded %.1f/s drops %d; held %.2f s (%d units), %d decoded waiting, "
+                     "%d audio units; clock-picture %+lld ms; gate %d rebuf %d; %.0f KB/s",
+                     st_shown / sec, st_dec / sec, drops - st_drops, sf_span(&g_sv) / 1e6, g_sv.n, g_pq_n, g_sa.n,
+                     (long long)((media_now_us() - cur_us) / 1000), gate, rebuf, by >= st_bytes ? (by - st_bytes) / 1024.0 / sec : 0.0);
+            st_t0 = tn; st_shown = st_dec = 0; st_drops = drops; st_bytes = by;
+        }
         int64_t disp_us = scrubbing ? scrub_us : (want_seek ? seek_to : cur_us);
         int sec = (int)(disp_us / 1000000);
         if (sec != last_sec) { last_sec = sec; dirty = 1; }
@@ -1447,7 +1460,7 @@ teardown_early:
     /* the reason is shown by the caller, once its menus have the screens again -- drawing a box
      * here, between the playback graphics' teardown and the menus' setup, is where a retry of a
      * failed stream crashed the system's graphics service (gsp, invalid handle) */
-    if (why[0]) snprintf(g_stream_err, sizeof g_stream_err, "%s\n\nDetails: moflex_player/plex_log.txt", why);
+    if (why[0]) snprintf(g_stream_err, sizeof g_stream_err, "%s\n\nDetails: moflex_player/stream_log.txt", why);
     return result;
 }
 

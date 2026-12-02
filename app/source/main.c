@@ -6489,7 +6489,7 @@ static MoflexResult plex_play(const PlexCfg *c, const PlexItem *it, int lib3d, l
     }
     if (p.naud > 0) snprintf(alang, sizeof alang, "%s", p.aud[asel].lang);
     if (ns < 0 && part == 0) {
-        char m[240]; snprintf(m, sizeof m, "The server didn't send the video's\ndetails.\n\n%s\n\nDetails: moflex_player/plex_log.txt", plex_error());
+        char m[240]; snprintf(m, sizeof m, "The server didn't send the video's\ndetails.\n\n%s\n\nDetails: moflex_player/stream_log.txt", plex_error());
         plex_log_end(); msg_screen("PLEX", m); return MOFLEX_QUIT_BACK;
     }
     {   int saved = moflex_fmt_load_key(key); if (saved >= 0) fmt = saved; }   /* the Format row's choice */
@@ -6531,7 +6531,7 @@ static MoflexResult plex_play(const PlexCfg *c, const PlexItem *it, int lib3d, l
     {   int sfmt = moflex_fmt_load_key(key); if (sfmt < 0) sfmt = plex_fmt(it, lib3d);
         msg_screen_nowait(it->title, "Asking the server to prepare\nthe video...");
         if (!plex_stream_check(c, it->rating, start, sfmt != 0, p.burn && sfmt == 0)) {
-            char m[260]; snprintf(m, sizeof m, "The server can't stream this.\n\n%s\n\nDetails: moflex_player/plex_log.txt", plex_error());
+            char m[260]; snprintf(m, sizeof m, "The server can't stream this.\n\n%s\n\nDetails: moflex_player/stream_log.txt", plex_error());
             plex_log_end(); msg_screen("PLEX", m);
             if (p.plex_sel != p.orig_sel) plex_select_sub(c, part, p.orig_sel);
             return MOFLEX_QUIT_BACK;
@@ -7271,7 +7271,15 @@ static const char *bts_error(void *ctx) {
     BtPlay *p = (BtPlay *)ctx;
     return p->err[0] ? p->err : "Big Top didn't send the video. Is FFmpeg working on the Big Top computer?";
 }
+static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char *title);
 static MoflexResult bt_stream_play(const BtCfg *c, const BtItem *it, const char *title) {
+    char lw[200]; snprintf(lw, sizeof lw, "Big Top: \"%.60s\" (item %s)%s", title, it->id, it->live ? ", mirroring" : "");
+    stream_log_begin(lw);
+    MoflexResult r = bt_stream_play_(c, it, title);
+    plex_log_end();
+    return r;
+}
+static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char *title) {
     static BtPlay p;
     memset(&p, 0, sizeof p);
     p.c = *c; snprintf(p.id, sizeof p.id, "%s", it->id); p.audio = -1; p.burn_sel = -1;
