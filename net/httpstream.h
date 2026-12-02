@@ -23,6 +23,7 @@ int    hs_done(HttpStream *s);
 int    hs_curl_rc(HttpStream *s);       /* curl result once the transfer ended */
 long   hs_http(HttpStream *s);          /* HTTP status once known, else 0 */
 unsigned long long hs_total(HttpStream *s);   /* body bytes received so far */
+long long hs_t0(HttpStream *s);                /* Big Top Game mode: the stream's time 0 (Unix ms), else 0 */
 void   hs_close(HttpStream *s);         /* abort + join + free */
 
 #endif

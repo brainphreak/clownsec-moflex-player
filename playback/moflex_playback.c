@@ -8139,6 +8139,9 @@ static struct {
     int pad, pad_sent;                      /* on; the thread has told Big Top it's on */
     u16 pbtn; u8 plt, prt; s16 plx, ply, prx, pry;
     u64 pad_err_at;
+    /* clock sync with Big Top (Game mode measures each picture's age): BTTIME every 2 s, the
+     * answer with the shortest round trip kept */
+    u64 sync_at; int clk_ok; long long clk_off; int clk_rtt;
 } g_mir = { .sock = -1 };
 
 static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
@@ -8150,10 +8153,33 @@ static void mir_pos(const char *rb, u64 now) {
  * tenth of a second while the mouse is on, so the pointer's place stays current), and Big Top's
  * answers -- where the pointer is -- are read */
 static void mir_note(const char *t);
+#define UNIX_FROM_3DS 2208988800000LL       /* osGetTime counts from 1900 */
 static void mir_thread(void *arg) {
     (void)arg;
     while (!g_mir.th_quit) {
         svcSleepThread(16 * 1000000LL);
+        if (osGetTime() - g_mir.sync_at >= 2000) {
+            u64 now = osGetTime(); g_mir.sync_at = now;
+            char p[64]; int n = snprintf(p, sizeof p, "BTTIME %llu", (unsigned long long)now);
+            LightLock_Lock(&g_mir.sk);
+            sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
+            for (int tries = 0; tries < 40; tries++) {   /* its answer comes in a few ms */
+                char rb[96]; int r = recvfrom(g_mir.sock, rb, sizeof rb - 1, 0, NULL, NULL);
+                if (r <= 0) { svcSleepThread(2 * 1000000LL); continue; }
+                rb[r] = 0;
+                unsigned long long sent; long long srv;
+                if (sscanf(rb, "BTTIME %llu %lld", &sent, &srv) == 2 && sent == now) {
+                    u64 back = osGetTime(); int rtt = (int)(back - sent);
+                    if (!g_mir.clk_ok || rtt <= g_mir.clk_rtt + 2) {
+                        g_mir.clk_off = srv - ((long long)(sent + back) / 2 - UNIX_FROM_3DS);
+                        g_mir.clk_rtt = rtt; g_mir.clk_ok = 1;
+                    }
+                    break;
+                }
+                mir_pos(rb, osGetTime());
+            }
+            LightLock_Unlock(&g_mir.sk);
+        }
         if (g_mir.pad || g_mir.pad_sent) {   /* the controller: its whole state, every pass */
             LightLock_Lock(&g_mir.lk);
             int on = g_mir.pad; u16 b = g_mir.pbtn; int lt = g_mir.plt, rt = g_mir.prt;
@@ -8245,6 +8271,12 @@ int  mirror_active(void) { return g_mir.on; }
 int  mirror_cursor(void) { return g_mir.on && g_mir.show; }
 int  mirror_game(void) { return g_mir.on && g_mir.game; }
 int  mirror_pad(void) { return g_mir.on && g_mir.pad; }
+/* Big Top's clock now, as a Unix time in ms (0 = not synced yet); *rtt the sync's round trip */
+long long mirror_server_now(int *rtt) {
+    if (!g_mir.on || !g_mir.clk_ok) return 0;
+    if (rtt) *rtt = g_mir.clk_rtt;
+    return (long long)osGetTime() - UNIX_FROM_3DS + g_mir.clk_off;
+}
 void mirror_set_mode(int fmt) {
     if (g_mir.mode != fmt) g_mir.dirty = 1;
     g_mir.mode = fmt;

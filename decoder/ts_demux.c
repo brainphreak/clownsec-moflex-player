@@ -273,6 +273,7 @@ int ts_push(TsDemux *d, const uint8_t *p, size_t n) {
 
 void ts_flush(TsDemux *d) { emit_video(d); if (d->aopen) emit_audio(d); }
 
+int64_t ts_base90(TsDemux *d) { return d ? d->base : -1; }
 int ts_pop(TsDemux *d, TsAU *au) {
     free(d->popped); d->popped = NULL;
     if (!d->qn) return 0;

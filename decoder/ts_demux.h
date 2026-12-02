@@ -34,6 +34,7 @@ void     ts_reset(TsDemux *d);              /* drop everything (a new stream fol
 int  ts_push(TsDemux *d, const uint8_t *p, size_t n);
 /* Next complete unit in arrival order. 1 = *au filled (valid until the next ts_pop), 0 = none. */
 int  ts_pop(TsDemux *d, TsAU *au);
+int64_t ts_base90(TsDemux *d);              /* the stream's first timestamp (90 kHz) the times count from; -1 none yet */
 /* Units waiting, and their payload bytes (to bound the buffer). */
 int  ts_queued(const TsDemux *d, size_t *bytes);
 /* End of stream: complete the last open video unit so it can be popped. */

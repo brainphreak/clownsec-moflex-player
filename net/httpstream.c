@@ -5,6 +5,7 @@
 #include <curl/curl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 struct HttpStream {
     char *url; char **hdr; int nhdr;
@@ -14,8 +15,15 @@ struct HttpStream {
     volatile long http;
     volatile int crc;                        /* curl result once done */
     volatile unsigned long long total;
+    volatile long long t0;                   /* Big Top Game mode: X-BigTop-T0 (a Unix time in ms) */
     Thread th;
 };
+static size_t on_header(char *p, size_t sz, size_t nm, void *u) {
+    HttpStream *s = (HttpStream *)u;
+    size_t n = sz * nm;
+    if (n > 13 && !strncasecmp(p, "X-BigTop-T0:", 12)) s->t0 = strtoll(p + 12, NULL, 10);
+    return n;
+}
 
 static size_t on_body(char *p, size_t sz, size_t nm, void *u) {
     HttpStream *s = (HttpStream *)u;
@@ -60,6 +68,8 @@ static void worker(void *arg) {
     curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, s);
+    curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, on_header);
+    curl_easy_setopt(e, CURLOPT_HEADERDATA, s);
     curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_progress);
     curl_easy_setopt(e, CURLOPT_XFERINFODATA, s);
@@ -114,6 +124,7 @@ size_t hs_buffered(HttpStream *s) { LightLock_Lock(&s->lock); size_t f = s->fill
 int    hs_done(HttpStream *s) { return s->done; }
 long   hs_http(HttpStream *s) { return s->http; }
 unsigned long long hs_total(HttpStream *s) { return s->total; }
+long long hs_t0(HttpStream *s) { return s ? s->t0 : 0; }
 void hs_close(HttpStream *s) {
     if (!s) return;
     s->stop = 1;

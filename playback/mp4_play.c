@@ -1166,6 +1166,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
     u64 behind_since = 0, last_report = osGetTime();
     /* every 2 s into the stream log: what arrived, what was decoded and shown, and the clock */
     int st_shown = 0, st_dec = 0, st_drops = 0; u64 st_t0 = osGetTime(), st_bytes = 0;
+    long long age_sum = 0, age_max = 0, age_min = 0; int age_n = 0;   /* Game mode: how old each shown picture was */
 
     while (!quit && aptMainLoop()) {
         hidScanInput();
@@ -1428,7 +1429,21 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             } else fast = 0;
         }
         if (newframe) st_shown++;
+        if (newframe && game && hs) {   /* its capture time on Big Top's clock: T0 + the stream's own timestamp */
+            long long t0 = hs_t0(hs), base = ts_base90(td); int rtt = 0;
+            long long now = mirror_server_now(&rtt);
+            if (t0 > 0 && base >= 0 && now > 0) {
+                long long age = now - (t0 + base / 90 + cur_us / 1000);
+                if (!age_n || age > age_max) age_max = age;
+                if (!age_n || age < age_min) age_min = age;
+                age_sum += age; age_n++;
+            }
+        }
         if (osGetTime() - st_t0 >= 2000) {
+            if (age_n) { int rtt = 0; mirror_server_now(&rtt);
+                plex_log("age: pictures shown %lld ms after capture (min %lld, max %lld; clock sync %d ms)",
+                         age_sum / age_n, age_min, age_max, rtt);
+                age_sum = 0; age_n = 0; }
             u64 tn = osGetTime(), by = hs ? hs_total(hs) : 0;
             float sec = (tn - st_t0) / 1000.0f;
             plex_log("stats: shown %.1f/s decoded %.1f/s drops %d; held %.2f s (%d units), %d decoded waiting, "
