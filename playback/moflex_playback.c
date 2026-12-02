@@ -8125,9 +8125,51 @@ static struct {
     unsigned sent;                          /* packets sent (shown, so a dead link is visible) */
     int show;                               /* MOUSE button: off (the default) = no pointer on the
                                              * picture and the circle pad / Y / X / L / R do nothing */
+    /* the mouse's network traffic runs on its own thread: a socket call from the playback loop can
+     * wait behind the video download (the 3DS's sockets are one service), and doing it every pass
+     * held mirroring to ~13 pictures a second. The loop only adds to these; the thread sends them. */
+    LightLock lk;                           /* acc_* / btn_now */
+    LightLock sk;                           /* the socket: the thread, or a keyboard packet */
+    int acc_dx, acc_dy, acc_wheel, btn_now;
+    Thread th; volatile int th_quit;
 } g_mir = { .sock = -1 };
 
 static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
+static void mir_pos(const char *rb, u64 now) {
+    int x, y, w = 0, h = 0;
+    if (sscanf(rb, "BTPOS %d %d %d %d", &x, &y, &w, &h) >= 2) { g_mir.px = x; g_mir.py = y; if (w > 0) { g_mir.sw = w; g_mir.sh = h; } g_mir.pos_at = now; }
+}
+/* the mouse thread: about 60 times a second, what the loop gathered goes to Big Top (at least every
+ * tenth of a second while the mouse is on, so the pointer's place stays current), and Big Top's
+ * answers -- where the pointer is -- are read */
+static void mir_thread(void *arg) {
+    (void)arg;
+    while (!g_mir.th_quit) {
+        svcSleepThread(16 * 1000000LL);
+        LightLock_Lock(&g_mir.lk);
+        int dx = g_mir.acc_dx, dy = g_mir.acc_dy, wheel = g_mir.acc_wheel, btn = g_mir.btn_now;
+        g_mir.acc_dx = g_mir.acc_dy = g_mir.acc_wheel = 0;
+        LightLock_Unlock(&g_mir.lk);
+        if (!g_mir.show) { btn = 0; dx = dy = wheel = 0; }
+        u64 now = osGetTime();
+        if (!g_mir.show && !g_mir.btn_sent) continue;      /* off: quiet (after letting go of any button) */
+        LightLock_Lock(&g_mir.sk);
+        char rb[96];
+        for (int k = 0; k < 8; k++) {
+            int n = recvfrom(g_mir.sock, rb, sizeof rb - 1, 0, NULL, NULL);
+            if (n <= 0) break;
+            rb[n] = 0; mir_pos(rb, now);
+        }
+        if (dx || dy || btn != g_mir.btn_sent || wheel || now - g_mir.sent_at >= 100) {
+            char p[96];
+            int n = snprintf(p, sizeof p, "BTIN %s %d %d %d %d", g_mir.token, dx, dy, btn, wheel);
+            if (sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to) == n) g_mir.sent++;
+            else snprintf(g_mir.why, sizeof g_mir.why, "sending failed");
+            g_mir.btn_sent = btn; g_mir.sent_at = now;
+        }
+        LightLock_Unlock(&g_mir.sk);
+    }
+}
 void mirror_setup(const char *host, const char *token, int mouse, int can_conv, const char *title) {
     mirror_off();
     g_mir.on = 1; g_mir.can_conv = can_conv; g_mir.mouse = 0; g_mir.dirty = 1; g_mir.drawn_sig = -1;
@@ -8149,8 +8191,13 @@ void mirror_setup(const char *host, const char *token, int mouse, int can_conv, 
     g_mir.px = g_mir.py = -1;
     g_mir.sock = s; g_mir.mouse = 1;
     snprintf(g_mir.token, sizeof g_mir.token, "%s", token);
+    LightLock_Init(&g_mir.lk); LightLock_Init(&g_mir.sk);
+    g_mir.th_quit = 0;
+    s32 prio = 0x30; svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_mir.th = threadCreate(mir_thread, NULL, 16 * 1024, prio + 1, -1, false);   /* just below playback */
 }
 void mirror_off(void) {
+    if (g_mir.th) { g_mir.th_quit = 1; threadJoin(g_mir.th, 2000000000ULL); threadFree(g_mir.th); g_mir.th = NULL; }
     if (g_mir.sock >= 0) {
         if (g_mir.btn_sent) {                 /* never leave a button held down on the computer */
             char p[96]; int n = snprintf(p, sizeof p, "BTIN %s 0 0 0 0", g_mir.token);
@@ -8189,8 +8236,15 @@ static void mir_note(const char *t) { snprintf(g_mir.note, sizeof g_mir.note, "%
 
 /* one keyboard packet, sent until Big Top says it typed it (UDP: a lost one is sent again, and
  * Big Top types a repeat only once). kind 'T' text, 'K' a key name. 1 when typed. */
+static int mir_key_send_(char kind, const char *arg);
 static int mir_key_send(char kind, const char *arg) {
     if (g_mir.sock < 0) return 0;
+    LightLock_Lock(&g_mir.sk);
+    int r = mir_key_send_(kind, arg);
+    LightLock_Unlock(&g_mir.sk);
+    return r;
+}
+static int mir_key_send_(char kind, const char *arg) {
     char p[640];
     unsigned seq = ++g_mir.seq;
     int n = snprintf(p, sizeof p, "BTKEY %s %u %c %s", g_mir.token, seq, kind, arg);
@@ -8238,12 +8292,7 @@ void mirror_keyboard(void) {
 static int mir_press(int row, int i, int *mode_out) {
     if (row == 2 && i == 1) return 1;
     if (row == 2) {         /* MOUSE: the picture is re-opened with the pointer captured, or without */
-        g_mir.show = !g_mir.show;
-        if (!g_mir.show && g_mir.sock >= 0 && g_mir.btn_sent) {   /* never leave a button held down */
-            char p[96]; int n = snprintf(p, sizeof p, "BTIN %s 0 0 0 0", g_mir.token);
-            sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to);
-            g_mir.btn_sent = 0;
-        }
+        g_mir.show = !g_mir.show;          /* off: the mouse thread lets go of any held button */
         g_mir.ax = g_mir.ay = 0;
         g_mir.dirty = 1;
         *mode_out = g_mir.mode; return 2;
@@ -8315,23 +8364,10 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
             wheel = (kh & KEY_L) ? 1 : -1; g_mir.wheel_at = now;
         }
     }
-    {   /* Big Top answers each packet with where the pointer is */
-        char rb[96];
-        for (int k = 0; k < 8; k++) {
-            int n = recvfrom(g_mir.sock, rb, sizeof rb - 1, 0, NULL, NULL);
-            if (n <= 0) break;
-            rb[n] = 0; int x, y, w = 0, h = 0;
-            if (sscanf(rb, "BTPOS %d %d %d %d", &x, &y, &w, &h) >= 2) { g_mir.px = x; g_mir.py = y; if (w > 0) { g_mir.sw = w; g_mir.sh = h; } g_mir.pos_at = now; }
-        }
-    }
-    /* a tenth of a second at most between packets, moving or not, so the pointer stays current */
-    if (dx || dy || btn != g_mir.btn_sent || wheel || now - g_mir.sent_at >= 100) {
-        char p[96];
-        int n = snprintf(p, sizeof p, "BTIN %s %d %d %d %d", g_mir.token, dx, dy, btn, wheel);
-        if (sendto(g_mir.sock, p, n, 0, (struct sockaddr *)&g_mir.to, sizeof g_mir.to) == n) g_mir.sent++;
-        else snprintf(g_mir.why, sizeof g_mir.why, "sending failed");
-        g_mir.btn_sent = btn; g_mir.sent_at = now;
-    }
+    /* no socket calls here: the mouse thread sends it (see mir_thread) */
+    LightLock_Lock(&g_mir.lk);
+    g_mir.acc_dx += dx; g_mir.acc_dy += dy; g_mir.acc_wheel += wheel; g_mir.btn_now = btn;
+    LightLock_Unlock(&g_mir.lk);
     return 0;
 }
 
