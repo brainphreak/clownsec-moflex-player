@@ -14,6 +14,11 @@ static void io_fill(MfxDemux *m) {
     int toread = mfx_rbuf_size;
     int64_t remain = m->file_size - m->rbase;         /* never read past the window (CIA-embedded moflex) */
     if (remain < mfx_rbuf_size) toread = remain > 0 ? (int)remain : 0;
+    /* a live stream (Big Top mirroring): one 4 KB block at a time. fread waits until it has all it
+     * asked for, and at the live edge 64 KB is the next half to three quarters of a second of
+     * stream -- the pictures in it came out in clumps that far apart (2D hid it behind its buffer,
+     * an Old 3DS's 3D ran dry and showed ~5 a second). A block is ~33 ms. */
+    if (m->live_seek && toread > 4096) toread = 4096;
     size_t got = toread ? fread(m->rbuf, 1, (size_t)toread, m->f) : 0;
     m->rn = (int)got;
     m->rp = 0;
