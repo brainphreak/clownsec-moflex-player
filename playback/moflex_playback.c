@@ -8132,6 +8132,7 @@ static struct {
     LightLock sk;                           /* the socket: the thread, or a keyboard packet */
     int acc_dx, acc_dy, acc_wheel, btn_now;
     Thread th; volatile int th_quit;
+    u64 in_at, hold_at;                     /* the last pass, and since when the stick is held out */
 } g_mir = { .sock = -1 };
 
 static int mir_modes_(int i) { static const int m[3] = { 0, 3, 2 }; return m[i]; }
@@ -8344,16 +8345,23 @@ int mirror_input(u32 kd, u32 kh, const touchPosition *tp, int *mode_out) {
         }
     }
     if (g_mir.sock < 0 || !g_mir.show) return 0;
-    /* circle pad: a small dead zone, then speed grows with the square of the push (fine aiming
-     * near the middle, fast across a big screen at the edge) */
+    /* circle pad: per second, not per pass of the loop (the loop's rate varies -- that made it fly
+     * once mirroring ran at full speed). Starts slow for aiming and speeds up the longer the stick
+     * is held out: x1 at first, x6 after two seconds; letting go starts slow again. How far it is
+     * pushed still counts (a light push is finer). */
     circlePosition cp; hidCircleRead(&cp);
     float fx = 0, fy = 0;
+    u64 tnow = osGetTime();
+    float dt = g_mir.in_at ? (tnow - g_mir.in_at) / 1000.0f : 0; if (dt > 0.05f) dt = 0.05f;
+    g_mir.in_at = tnow;
     int mag = (int)sqrtf((float)(cp.dx * cp.dx + cp.dy * cp.dy));
     if (mag > 14) {
+        if (!g_mir.hold_at) g_mir.hold_at = tnow;
         float v = (mag - 14) / 142.0f; if (v > 1) v = 1;
-        float sp = 2.0f + v * v * 38.0f;               /* pixels per refresh */
+        float held = (tnow - g_mir.hold_at) / 1000.0f; if (held > 2.0f) held = 2.0f;
+        float sp = (40.0f + v * v * 260.0f) * (1.0f + held * 2.5f) * dt;   /* pixels this pass */
         fx = cp.dx / (float)mag * sp; fy = -cp.dy / (float)mag * sp;
-    }
+    } else g_mir.hold_at = 0;
     g_mir.ax += fx; g_mir.ay += fy;
     int dx = (int)g_mir.ax, dy = (int)g_mir.ay;
     g_mir.ax -= dx; g_mir.ay -= dy;
