@@ -5776,7 +5776,7 @@ static MoflexResult moflex_play_ring(const char *path) {
          * pressing L+R again unlocks. (L alone used to lock touch-only, but stray button presses
          * were just as much of a problem in a pocket/bag.) */
         wake_swallow(&kd, &kh);                 /* back from HOME: the returning press does nothing */
-        if ((kh & KEY_L) && (kh & KEY_R) && (kd & (KEY_L | KEY_R))) {
+        if (!mirror_pad() && (kh & KEY_L) && (kh & KEY_R) && (kd & (KEY_L | KEY_R))) {   /* (PAD: L+R are the game's) */
             g_touch_locked = !g_touch_locked; g_lock_toast = 0; dirty = 1; kd = 0; kh = 0;
         }
         if (g_touch_locked) {
@@ -7917,7 +7917,7 @@ void kit_input(u32 *pkd, u32 *pkh, int *dirty) {
         }
     }
     wake_swallow(&kd, &kh);               /* back from HOME: the returning press does nothing */
-    if ((kh & KEY_L) && (kh & KEY_R) && (kd & (KEY_L | KEY_R))) {   /* L+R: full lock */
+    if (!mirror_pad() && (kh & KEY_L) && (kh & KEY_R) && (kd & (KEY_L | KEY_R))) {   /* L+R: full lock (PAD: the game's) */
         g_touch_locked = !g_touch_locked; g_lock_toast = 0; *dirty = 1; kd = 0; kh = 0;
     }
     if (g_touch_locked) {
@@ -8244,6 +8244,7 @@ void mirror_off(void) {
 int  mirror_active(void) { return g_mir.on; }
 int  mirror_cursor(void) { return g_mir.on && g_mir.show; }
 int  mirror_game(void) { return g_mir.on && g_mir.game; }
+int  mirror_pad(void) { return g_mir.on && g_mir.pad; }
 void mirror_set_mode(int fmt) {
     if (g_mir.mode != fmt) g_mir.dirty = 1;
     g_mir.mode = fmt;
@@ -8483,13 +8484,14 @@ static void mirror_prep(void) {
     ui_clear(UI_BG);
     if (g_mir.pad) {   /* the controller screen */
         ui_text(10, 8, 2, UI_INK, "CONTROLLER");
-        ui_text(10, 34, 1, UI_DIM, "The 3DS is an Xbox controller on the computer");
-        ui_text(10, 56, 1, UI_INK, "B A Y X: Xbox A B X Y    L R: bumpers");
-        ui_text(10, 72, 1, UI_INK, "ZL ZR: triggers    Circle Pad: left stick");
-        ui_text(10, 88, 1, UI_INK, "C-stick: right stick    D-pad: D-pad");
-        ui_text(10, 104, 1, UI_INK, "START: Start    SELECT: Back");
-        if (note) ui_text(10, 126, 1, UI_NEON, g_mir.note);
-        else ui_text(10, 126, 1, UI_DIM, "Hold these on the screen:");
+        ui_text(10, 34, 1, UI_DIM, "Your 3DS is the PC's Xbox controller");
+        ui_text(10, 54, 1, UI_INK, "B A Y X  =  Xbox A B X Y");
+        ui_text(10, 70, 1, UI_INK, "L R = bumpers   ZL ZR = triggers");
+        ui_text(10, 86, 1, UI_INK, "Circle Pad = left stick");
+        ui_text(10, 102, 1, UI_INK, "C-stick = right stick");
+        ui_text(10, 118, 1, UI_INK, "START SELECT = Start Back");
+        if (note) ui_text(10, 134, 1, UI_NEON, g_mir.note);
+        else ui_text(10, 134, 1, UI_DIM, "Hold on the screen:");
         ui_button(8, MIR_PY, 96, MIR_PH, "L3", 0, UI_NEON);
         ui_button(112, MIR_PY, 96, MIR_PH, "R3", 0, UI_NEON);
         ui_button(216, MIR_PY, 96, MIR_PH, "GUIDE", 0, UI_NEON);

@@ -58,6 +58,7 @@ int  mirror_active(void);
 void mirror_set_mode(int fmt);
 void mirror_stats(float fps, float buffered_s);
 int  mirror_game(void);       /* the GAME button is on: least delay (stream asks game=1) */
+int  mirror_pad(void);        /* PAD is on: every button is the virtual controller's (no L+R lock) */
 int  mirror_cursor(void);     /* the MOUSE button is on: the stream asks for the pointer (cursor=1) */
 void mirror_keyboard(void);   /* between stream runs: the keyboard, if asked for (START / TYPE) */
 #include <3ds.h>
