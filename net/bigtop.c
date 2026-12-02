@@ -493,9 +493,9 @@ int bt_tracks(const BtCfg *c, const char *id, BtTracks *t) {
 HttpStream *bt_stream_open(const BtCfg *c, const char *id, long long at_ms, int fmt, int audio, int burn) {
     char url[320];
     /* fmt 3 = 2D to 3D: Big Top converts the 2D video to full side-by-side (drawn as fmt 1) */
-    snprintf(url, sizeof url, "%s/api/items/%s/stream.ts?t=%lld&fmt=%d%s&audio=%d&burn=%d&cursor=%d&client=%s",
+    snprintf(url, sizeof url, "%s/api/items/%s/stream.ts?t=%lld&fmt=%d%s&audio=%d&burn=%d&cursor=%d%s&client=%s",
              c->url, id, at_ms > 0 ? at_ms : 0, fmt == 3 ? 1 : fmt, fmt == 3 ? "&conv3d=1" : "", audio, burn,
-             mirror_cursor(), c->client);
+             mirror_cursor(), mirror_game() ? "&game=1" : "", c->client);
     bt_add_key(url, sizeof url);
     HttpStream *s = hs_open(url, NULL, 2u << 20);
     if (!s) snprintf(g_err, sizeof g_err, "Could not start the stream.");

@@ -933,6 +933,14 @@ static void sf_drop(SFifo *f) {
     f->h = (f->h + 1) % f->cap; f->n--;
 }
 static void sf_clear(SFifo *f) { while (f->n) sf_drop(f); }
+/* drop everything before the newest keyframe (Game mode catching up); 1 if anything went */
+static int sf_skip_to_last_key(SFifo *f) {
+    int last = -1;
+    for (int i = 0; i < f->n; i++) if (f->v[(f->h + i) % f->cap].key) last = i;
+    if (last <= 0) return 0;
+    while (last-- > 0) sf_drop(f);
+    return 1;
+}
 static void sf_free(SFifo *f) { sf_clear(f); free(f->v); memset(f, 0, sizeof *f); }
 
 static SFifo  g_sv, g_sa;            /* video / audio units waiting */
@@ -953,11 +961,19 @@ static void stream_fill(HttpStream *hs, TsDemux *td) {
     }
 }
 /* the file path's pump_audio, fed from the audio FIFO */
+static int g_awb_max = NWB;          /* sound buffers queued on the DSP at most (Game mode: 4, ~85 ms) */
 static void pump_stream_audio(void) {
     if (!g_have_audio) return;
+    int queued = 0;
+    for (int i = 0; i < NWB; i++)
+        if (g_wb[i].status == NDSP_WBUF_QUEUED || g_wb[i].status == NDSP_WBUF_PLAYING) queued++;
     for (int i = 0; i < NWB; i++) {
         ndspWaveBuf *wb = &g_wb[i];
         if (wb->status != NDSP_WBUF_FREE && wb->status != NDSP_WBUF_DONE) continue;
+        if (queued >= g_awb_max) {          /* (a finished one is still counted as played) */
+            if (wb->status == NDSP_WBUF_DONE) { g_a_played += g_slot_ns[i]; g_slot_ns[i] = 0; wb->status = NDSP_WBUF_FREE; }
+            continue;
+        }
         if (wb->status == NDSP_WBUF_DONE) { g_a_played += g_slot_ns[i]; g_slot_ns[i] = 0; }
         SAu *a = sf_front(&g_sa);
         if (!a) continue;
@@ -970,7 +986,7 @@ static void pump_stream_audio(void) {
         memset(wb, 0, sizeof *wb);
         wb->data_vaddr = g_abuf[i]; wb->nsamples = sp; g_slot_ns[i] = sp;
         ndspChnWaveBufAdd(0, wb);
-        g_a_started = 1;
+        g_a_started = 1; queued++;
     }
 }
 static void stream_audio_reset(void) {
@@ -1133,7 +1149,13 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
      * coming -- the sound ran on over a frozen picture. So: start only with ~2 s of video in hand,
      * and if the video runs dry mid-film, PAUSE the sound until ~1.5 s has built up again. */
     int rebuf = 0;
-    #define PREBUF_US  (src->live ? 500000 : 2000000)   /* live: what's on the screen now, not 2 s ago */
+    /* Game mode (Big Top mirroring, New 3DS): the least delay -- no head start, each picture shown
+     * as soon as it is decoded (not timed to the sound), the sound kept short, and when video piles
+     * up the player jumps to the newest keyframe. Watching keeps the smooth, timed playback. */
+    int game = src->live && mirror_game();
+    g_awb_max = game ? 4 : NWB;
+    if (src->live) plex_log("stream: %s", game ? "Game mode (least delay)" : "watching mode");
+    #define PREBUF_US  (src->live ? (game ? 0 : 500000) : 2000000)   /* live: what's on the screen now, not 2 s ago */
     #define REBUF_US   (src->live ? 400000 : 1500000)
     #define GATE_ARM() do { gate = 1; gate_fed = 0; if (g_have_audio) ndspChnSetPaused(0, true); clk_pause(); } while (0)
     GATE_ARM();
@@ -1337,7 +1359,11 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             if (gate && gate_fed > 240) { snprintf(why, sizeof why, "The video decoder produced no picture."); break; }
 
             int ended = hs && hs_done(hs);
-            if (!gate && !rebuf && !g_sv.n && g_pq_n == 0 && !mp4_mvd_pending() && hs && !ended) {
+            if (game) {   /* keep up with the computer: drop what fell behind */
+                if (sf_span(&g_sv) > 250000 && !mp4_mvd_pending() && sf_skip_to_last_key(&g_sv)) need_key = 1;
+                if (sf_span(&g_sa) > 200000) while (g_sa.n > 1 && sf_span(&g_sa) > 80000) sf_drop(&g_sa);
+            }
+            if (!game && !gate && !rebuf && !g_sv.n && g_pq_n == 0 && !mp4_mvd_pending() && hs && !ended) {
                 rebuf = 1;                        /* video ran dry: hold the sound with the picture */
                 if (g_have_audio) ndspChnSetPaused(0, true);
                 clk_pause();
@@ -1349,7 +1375,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 behind_since = 0;
             }
             if (g_pq_n > 0 && gate && (ended || sf_span(&g_sv) >= PREBUF_US) &&
-                (!g_have_audio || g_sa.n > 8 || ended)) {
+                (!g_have_audio || game || g_sa.n > 8 || ended)) {
                 /* first picture after open/seek -- and enough sound queued to start with it */
                 int mi = 0;
                 for (int i = 1; i < g_pq_n; i++) if (g_pq[i].cts < g_pq[mi].cts) mi = i;
@@ -1360,7 +1386,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 if (g_have_audio) ndspChnSetPaused(0, false);
                 else clk_set(cur_us, 1);
             } else if (g_pq_n > 0 && !gate) {
-                int64_t now = media_now_us();
+                int64_t now = game ? INT64_MAX / 4 : media_now_us();   /* Game mode: everything decoded is due */
                 int pick = -1; int64_t pick_cts = 0;
                 while (g_pq_n > 0) {
                     int mi = 0;
@@ -1372,7 +1398,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 }
                 if (pick >= 0) {
                     cur_us = pick_cts;
-                    if (now - cur_us > 750000) {
+                    if (!game && now - cur_us > 750000) {
                         u64 tnow = osGetTime();
                         if (!behind_since) behind_since = tnow;
                         else if (tnow - behind_since > 3000 && !want_seek) { seek_to = now; want_seek = 1; behind_since = 0; }
@@ -1395,7 +1421,7 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             u64 tn = osGetTime();
             if (!st_t || tn < st_t) st_t = tn;
             if (tn - st_t >= 1000) { mirror_stats(st_n * 1000.0f / (float)(tn - st_t), sf_span(&g_sv) / 1e6f); st_n = 0; st_t = tn; dirty = 1; }
-            if (g_have_audio && !gate) {
+            if (g_have_audio && !gate && !game) {
                 int64_t sp = sf_span(&g_sv);
                 if (!fast && sp > 900000) { fast = 1; ndspChnSetRate(0, (float)g_aac.rate * 1.06f); }
                 else if (fast && sp < 450000) { fast = 0; ndspChnSetRate(0, (float)g_aac.rate); }
