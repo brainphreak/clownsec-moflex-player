@@ -219,6 +219,9 @@ int moflex_seek_wait_hook(int poll) {
 /* diagnostics logs are opt-in: create sdmc:/moflex_player/debug_on.txt to turn them on. Normal use
  * never writes them -- no SD writes while a film plays, no logs that grow forever. */
 #ifdef LAB_AUTOPLAY
+static long long g_lab_av[40][3]; static int g_lab_avn;   /* lab: live picture clock vs sound position */
+#endif
+#ifdef LAB_AUTOPLAY
 static long long g_lab_st[8][3]; static int g_lab_stn;   /* lab: where each stutter happened */
 u64 g_lab_deadline;   /* lab build: playback stops on its own at this osGetTime() */
 /* SYNC PROBE (sync=1, for the flash+click test clip): the true A/V offset on the console. Each click
@@ -3973,7 +3976,10 @@ gdone:
  *     the linear heap is tight, and an oversized reserve here starves the video ring to zero (which
  *     then faults on `wr % NB`). 24 x 2048 stereo = 192KB is ~1.1s of read-ahead, plenty. --- */
 #define R3_AWB  48            /* wavebufs: deep audio read-ahead so audio rides through decode dips */
-#define R3_ABUF 2048          /* max samples/ch per audio packet (real ~2k) */
+#define R3_ABUF 4096          /* max samples/ch per audio packet: Nintendo's ~2k; Big Top's live
+                                 * encoder bundles a picture's worth (44100/20 = 2205 at 20 a second) --
+                                 * at 2048 those were DROPPED, live 3D's sound ran at ~0.46x and the
+                                 * picture, timed by it, at ~7 a second */
 static ndspWaveBuf r3_wb[R3_AWB]; static int16_t *r3_ab[R3_AWB];
 static int16_t *r3_raw;            /* R3_AWB x R3_ABUF x channels unscaled samples, or NULL */
 /* AUDIO TRIM after a seek: the reader rewinds to the landing block, whose audio starts before the
@@ -4008,7 +4014,10 @@ static u64 r3_last;   /* last poll tick, for the phase-locked clock */
  * (23.976 fps on the 59.83 Hz LCD: 0.18% slower) so frames land on an exact 3,2,3,2 refresh pattern,
  * and nudges it to hold A/V sync; the smoothed clock below advances at this speed. */
 static float r3_aspeed = 1.0f;
-static void r3_set_aspeed(float sp) { r3_aspeed = sp; ndspChnSetRate(0, (float)r3_arate * sp); }
+/* a live picture (Big Top mirroring) that fell behind the computer -- the sound queue grew -- plays a
+ * little fast until it is back (see the ring loop); 1 otherwise */
+static float g_live_k = 1.0f;
+static void r3_set_aspeed(float sp) { r3_aspeed = sp; ndspChnSetRate(0, (float)r3_arate * sp * g_live_k); }
 /* READER ON CORE 1: file reading + audio feeding run on their own thread, so the decode core never
  * waits on the SD card / network. These locks guard what both sides touch. */
 static LightLock g_vqlk;     /* compressed-video backlog + keyframe list */
@@ -4066,7 +4075,7 @@ static void r3_audio_poll(void) {
     if (r3_last == 0) r3_last = now;
     int64_t dt = (int64_t)((now - r3_last) * 1000000LL / SYSCLOCK_ARM11);
     r3_last = now;
-    r3_apos += (int64_t)(dt * r3_aspeed);                           /* smooth free-run, at the audio's speed */
+    r3_apos += (int64_t)(dt * r3_aspeed * g_live_k);                           /* smooth free-run, at the audio's speed */
     int64_t audio = (int64_t)(r3_aplayed * 1000000LL / r3_arate);
     if (r3_apos < audio)                 r3_apos += (audio - r3_apos) / 8;               /* fell behind -> ease up */
     else if (r3_apos > audio + 100000)   r3_apos -= (r3_apos - audio - 100000) / 8;      /* too far ahead -> ease back */
@@ -6386,10 +6395,37 @@ static MoflexResult moflex_play_ring(const char *path) {
             u64 now_t = svcGetSystemTick();
             if (dry) { if (!st_starve_t0) st_starve_t0 = now_t; }
             else if (st_starve_t0) { st_starve_ticks += now_t - st_starve_t0; st_starve_t0 = 0; } }
+        if (g_live_mode && have_audio && gated && playing) {
+            /* live: how much sound is waiting on the DSP is how far behind the computer this is. It
+             * creeps up (the sound runs at the display's 0.9971 lock, and every short wait for the
+             * next sound adds to it): with the sound bank near full (~1.5 s) play 3% fast, back to normal
+             * under ~0.8 s -- the delay stays put instead of growing ~10 s an hour. */
+            long qs = 0;
+            for (int i = 0; i < r3_nawb; i++)
+                if (r3_wb[i].status == NDSP_WBUF_QUEUED || r3_wb[i].status == NDSP_WBUF_PLAYING) qs += r3_wb[i].nsamples;
+            long qms = r3_arate > 0 ? qs * 1000 / r3_arate : 0;
+            float k = g_live_k;
+            if (qms > 1500 && k == 1.0f) k = 1.03f;        /* (the bank holds ~2.4 s: near full = behind) */
+            else if (qms < 800 && k != 1.0f) k = 1.0f;
+            if (k != g_live_k) { g_live_k = k; r3_set_aspeed(r3_aspeed); }
+        } else if (g_live_k != 1.0f) { g_live_k = 1.0f; if (have_audio) r3_set_aspeed(r3_aspeed); }
         int64_t apos;
         if (have_audio) apos = r3_apos;
         else { if (!r3_wallset && wr >= PRIME) { r3_wall0 = osGetTime(); r3_wallset = 1; }
                apos = r3_wallset ? (int64_t)(osGetTime() - r3_wall0) * 1000 : -1; }
+#ifdef LAB_AUTOPLAY
+        {   /* lab: live sync -- where the sound is against the wall clock the picture follows, every 2 s */
+            static u64 lab_av_t;
+            static u64 lab_w0; if (!gated) lab_w0 = 0; else if (!lab_w0) lab_w0 = osGetTime();
+            if (g_live_mode && have_audio && lab_w0 && g_lab_avn < 40 && osGetTime() - lab_av_t >= 2000) {
+                lab_av_t = osGetTime();
+                g_lab_av[g_lab_avn][0] = (long long)(osGetTime() - lab_w0);   /* wall clock since the start */ g_lab_av[g_lab_avn][1] = r3_apos / 1000;
+                {   long qs = 0; for (int i = 0; i < r3_nawb; i++)
+                        if (r3_wb[i].status == NDSP_WBUF_QUEUED || r3_wb[i].status == NDSP_WBUF_PLAYING) qs += r3_wb[i].nsamples;
+                    g_lab_av[g_lab_avn][2] = r3_arate > 0 ? qs * 1000 / r3_arate : -1; }
+                g_lab_avn++;
+            } }
+#endif
 
         /* ---- present (audio-master): drop stale banked pairs (content-time already passed), show the due
          *      pair. rts and apos share origin 0 (content-0 at start, seek-pos after a seek), so compare
@@ -6718,7 +6754,12 @@ static MoflexResult moflex_play_ring(const char *path) {
                         g_lab_noq, g_lab_noflush);
                 for (int i = 0; i < g_lab_stn; i++)
                     fprintf(sf, "LAB stutter %d: frame #%ld  video %lld ms  gap %lld ms\n", i, (long)g_lab_st[i][0],
-                            (long long)g_lab_st[i][1], (long long)g_lab_st[i][2]); }
+                            (long long)g_lab_st[i][1], (long long)g_lab_st[i][2]); 
+                for (int i = 0; i < g_lab_avn; i++)
+                    fprintf(sf, "LAB avsync: wall %lld ms  sound %lld ms  sound-wall %+lld ms  sound queued %lld ms  speed %.2f\n",
+                            (long long)g_lab_av[i][0], (long long)g_lab_av[i][1], (long long)(g_lab_av[i][1] - g_lab_av[i][0]),
+                            (long long)g_lab_av[i][2], (double)g_live_k);
+                g_lab_avn = 0; }
 #endif
             fclose(sf);
         }

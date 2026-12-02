@@ -98,6 +98,7 @@ FILE *bt_open_media(const char *path);
  * 1 full side-by-side, 2 half side-by-side. */
 void bt_live_arm(const char *item_id, int fmt, long long dur_ms, long long start_ms);
 void bt_live_disarm(void);
+extern char bt_url_extra[64];
 /* the item id inside a bigtop: path ("" if it isn't one) */
 void bt_path_item(const char *path, char *id, int cap);
 

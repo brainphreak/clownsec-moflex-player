@@ -428,6 +428,7 @@ void bt_live_arm(const char *item_id, int fmt, long long dur_ms, long long start
     g_live.on = 1;
     live_install_hook();
 }
+char bt_url_extra[64] = "";   /* (the lab: more query options for the live stream, e.g. "&sound=0") */
 void bt_live_disarm(void) { g_live.on = 0; }
 
 FILE *bt_open_media(const char *path) {
@@ -443,9 +444,9 @@ FILE *bt_open_media(const char *path) {
         }
         char url[320];
         /* fmt 3 = 2D to 3D: Big Top converts the 2D video and sends a 3D moflex */
-        snprintf(url, sizeof url, "%s/api/items/%s/stream.moflex?fmt=%d%s&cursor=%d&client=%s",
+        snprintf(url, sizeof url, "%s/api/items/%s/stream.moflex?fmt=%d%s&cursor=%d%s&client=%s",
                  g_play_cfg.url, id, g_live.fmt == 3 ? 0 : g_live.fmt, g_live.fmt == 3 ? "&conv3d=1" : "",
-                 mirror_cursor(), g_play_cfg.client);
+                 mirror_cursor(), bt_url_extra, g_play_cfg.client);
         bt_add_key(url, sizeof url);
         /* start where playback will: the resume point as it is NOW -- after the Resume / Start over
          * prompt, which clears it on Start over (arming with the old point made Start over resume).
