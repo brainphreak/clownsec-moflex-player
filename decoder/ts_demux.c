@@ -11,6 +11,7 @@ struct TsDemux {
     /* PES being assembled, per stream */
     uint8_t *vbuf; size_t vlen, vcap; int64_t vpts, vdts; int vopen;
     uint8_t *abuf; size_t alen, acap; int64_t apts; int aopen;
+    size_t   vwant, awant;                   /* the PES's stated payload size (0 = not given) */
     /* completed units, a growable ring */
     TsQ     *q; int qcap, qh, qn; size_t qbytes;
     uint8_t *popped;                         /* last unit handed out (freed on the next pop) */
@@ -212,17 +213,23 @@ static void on_pes_payload(TsDemux *d, int video, int pusi, const uint8_t *p, si
         if (n < 9 || p[0] || p[1] || p[2] != 1) return;   /* not a PES header */
         int flags = p[7], hl = p[8];
         if ((size_t)(9 + hl) > n) return;
+        /* the PES says how long it is (Big Top's Game mode, and audio): the unit is complete the
+         * moment that much is in -- not when the next one starts, a whole picture later */
+        size_t plen = ((size_t)p[4] << 8) | p[5];
+        size_t want = plen > (size_t)(3 + hl) ? plen - 3 - hl : 0;
         int64_t pts = -1, dts = -1;
         if (flags & 0x80) pts = ((int64_t)(p[9] & 0x0E) << 29) | ((int64_t)p[10] << 22) | ((int64_t)(p[11] & 0xFE) << 14) | ((int64_t)p[12] << 7) | (p[13] >> 1);
         if (flags & 0x40) dts = ((int64_t)(p[14] & 0x0E) << 29) | ((int64_t)p[15] << 22) | ((int64_t)(p[16] & 0xFE) << 14) | ((int64_t)p[17] << 7) | (p[18] >> 1);
         p += 9 + hl; n -= 9 + hl;
         int64_t pu = pts >= 0 ? ts_time(d, pts) : 0;
         int64_t du = dts >= 0 ? ts_time(d, dts) : pu;
-        if (video) { d->vopen = 1; d->vlen = 0; d->vpts = pu; d->vdts = du; }
-        else       { d->aopen = 1; d->alen = 0; d->apts = pu; }
+        if (video) { d->vopen = 1; d->vlen = 0; d->vpts = pu; d->vdts = du; d->vwant = want; }
+        else       { d->aopen = 1; d->alen = 0; d->apts = pu; d->awant = want; }
     }
-    if (video) { if (!d->vopen || !grow(&d->vbuf, &d->vcap, d->vlen + n)) return; memcpy(d->vbuf + d->vlen, p, n); d->vlen += n; }
-    else       { if (!d->aopen || !grow(&d->abuf, &d->acap, d->alen + n)) return; memcpy(d->abuf + d->alen, p, n); d->alen += n; }
+    if (video) { if (!d->vopen || !grow(&d->vbuf, &d->vcap, d->vlen + n)) return; memcpy(d->vbuf + d->vlen, p, n); d->vlen += n;
+                 if (d->vwant && d->vlen >= d->vwant) emit_video(d); }
+    else       { if (!d->aopen || !grow(&d->abuf, &d->acap, d->alen + n)) return; memcpy(d->abuf + d->alen, p, n); d->alen += n;
+                 if (d->awant && d->alen >= d->awant) emit_audio(d); }
 }
 
 static void on_packet(TsDemux *d, const uint8_t *k) {
