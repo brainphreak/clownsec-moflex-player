@@ -229,7 +229,7 @@ u64 g_lab_deadline;   /* lab build: playback stops on its own at this osGetTime(
  * in the decoded picture. When a flash frame is put on screen, the DSP's real position is compared
  * with the nearest click: + = the sound came first. fskip=N forces a catch-up skip every N s. */
 int g_lab_sync, g_lab_fskip, g_lab_ff, g_lab_ffp;   /* ff=N: tap fast-forward every N s of playback (4 taps), log where it lands; ffp=1: pause just before each tap */
-static long long g_lab_ffl[8][4]; static int g_lab_ffn;
+static long long g_lab_ffl[8][5]; static u64 g_lab_land0, g_lab_landms; static int g_lab_ffn;
 static long long sp_fed, sp_click[16]; static int sp_nc, sp_quiet = 1;
 static int64_t sp_flash[16]; static volatile int sp_nf; static int64_t sp_last = -1;
 #endif
@@ -4824,6 +4824,7 @@ typedef struct {
      * prime pair -- so the UI never waits on it; a new touch cancels it (land_cancel). */
     volatile int land_seq, land_done_seq, land_ok, land_slot, land_cancel;
     volatile long long land_T, land_lts;
+    volatile int land_exact;         /* one 5 s tap: decode on from the keyframe to the exact target */
     volatile long long land_floor;   /* forward seek: where it started (the landing must pass it), else -1 */
     int land_handled;
     volatile int land_active;            /* a landing (not a preview) is running: land_cancel applies */
@@ -5129,6 +5130,7 @@ static void r3_reader_thread(void *arg) {
 static int r3_land(R3S *s, int64_t T, int slot, int64_t *lts_out) {
     MfxDemux *m = s->m; AVCodecContext *ctx = s->ctx;
     int64_t land_tgt = T;
+    int exact = s->land_exact;
     do_seek(m, ctx, T);
     {   MfxPacket pk; int direct_kf = 0;
         for (int g = 0; g < 200 && !LAND_CUT; g++) {
@@ -5149,14 +5151,14 @@ static int r3_land(R3S *s, int64_t T, int slot, int64_t *lts_out) {
             if (kf_marker >= 0) land_tgt = kf_marker;
             /* a forward skip whose keyframe is at/behind where it started would jump BACK (the 5 s
              * >> on a film with keyframes ~25 s apart): take the first keyframe after the target */
-            if (kf_marker >= 0 && s->land_floor >= 0 && kf_marker <= s->land_floor && !LAND_CUT) {
+            if (kf_marker >= 0 && !exact && s->land_floor >= 0 && kf_marker <= s->land_floor && !LAND_CUT) {   /* one tap: exact below instead */
                 do_seek(m, ctx, T);
-                int64_t cm = m->ts;
+                int64_t cm = m->ts; exact = 1;     /* none ahead (the film's last stretch): decode on to T */
                 for (long g = 0; g < 60000 && !LAND_CUT; g++) {
                     if (mfx_next_packet(m, &pk) != 1) break;
                     if (m->ts != cm) { if (m->ts > T + 40000000) break; cm = m->ts; }
                     if (m->streams[pk.stream_index].media_type != MFX_TYPE_VIDEO) continue;
-                    if (pk.keyframe) { land_tgt = cm; break; }
+                    if (pk.keyframe) { land_tgt = cm; exact = 0; break; }
                 }
             }
         }
@@ -5222,6 +5224,31 @@ static int r3_land(R3S *s, int64_t T, int slot, int64_t *lts_out) {
                     if (m->ts != vb_ts) { vb_ts = m->ts; vb_cnt = 0; } vb_cnt++; break; } }
             int gR = 0;
             if (!haveR || !(mobi_decode(ctx, s->fR, &gR, &(AVPacket){ .data = pr.data, .size = pr.size }) >= 0 && gR)) continue;
+        }
+        /* EXACT (one 5 s tap, or nothing to land on ahead): the keyframe can be up to ~30 s before T --
+         * decode on (references live, nothing shown) to the pair at T. ~0.6 s per second of film on an
+         * Old 3DS in 3D; a new press cancels it. */
+        if (exact) {
+            while (lts + s->pair_dur <= T && !LAND_CUT) {
+                int okp = 1; int64_t plts = -1;
+                for (int e = 0; e < eyes && okp; e++) {
+                    MfxPacket q;
+                    for (;;) {
+                        if (mfx_next_packet(m, &q) != 1) { okp = 0; break; }
+                        if (m->streams[q.stream_index].media_type != MFX_TYPE_VIDEO) continue;
+                        if (m->ts != vb_ts) { vb_ts = m->ts; vb_cnt = 0; }
+                        int ib = vb_cnt++; vseen++;
+                        if (e == 0) plts = m->ts + (int64_t)(ib / eyes) * s->pair_dur;
+                        int gf = 0; mobi_decode(ctx, e ? s->fR : s->fL, &gf, &(AVPacket){ .data = q.data, .size = q.size });
+                        break;
+                    }
+                }
+                if (!okp) break;
+                lts = plts;
+            }
+            if (LAND_CUT) return 0;
+        }
+        if (s->is3d) {
             C3D_Tex *tA = s->eye_swap ? &r3_texR[slot] : &r3_texL[slot];
             C3D_Tex *tB = s->eye_swap ? &r3_texL[slot] : &r3_texR[slot];
             g_y2r_start(s->fL, tA, s->W, s->H); g_y2r_wait(tA);
@@ -5232,8 +5259,15 @@ static int r3_land(R3S *s, int64_t T, int slot, int64_t *lts_out) {
          * decoder flush -- its references are the pair just decoded) so the reader feeds the audio
          * from here, and have it drop the video packets the prime already used. Without this the sound
          * started up to a block (~1 s) after the picture. */
-        mfx_seek_time(m, prime_from);
-        s->vskip = vseen;
+        if (exact && lts > prime_from) {           /* decoded on: restart the reader at the landing's block,
+                                                    * not ~30 s back at the keyframe (that replayed all its
+                                                    * sound through the trim and the picture started late) */
+            mfx_seek_time(m, vb_ts);
+            s->vskip = vb_cnt;
+        } else {
+            mfx_seek_time(m, prime_from);
+            s->vskip = vseen;
+        }
         return 1;
     }
     return 0;
@@ -5774,10 +5808,10 @@ static MoflexResult moflex_play_ring(const char *path) {
                 u64 nw = osGetTime();
                 if (!ff_t0) { ff_t0 = nw; ff_next = nw + (u64)g_lab_ff * 1000; ff_log = 0; }
                 if (g_lab_ffp && !ff_log && playing && gated && nw + 1000 >= ff_next) { kd |= KEY_A; kh |= KEY_A; }
-                else if (!ff_log && nw >= ff_next && gated) { ff_before = cur_us; kd |= KEY_RIGHT; kh |= KEY_RIGHT; ff_log = nw + 3000; }
+                else if (!ff_log && nw >= ff_next && gated) { ff_before = cur_us; kd |= KEY_RIGHT; kh |= KEY_RIGHT; ff_log = nw + 12000; }
                 else if (ff_log && nw >= ff_log) {
                     g_lab_ffl[g_lab_ffn][0] = ff_before / 1000; g_lab_ffl[g_lab_ffn][1] = cur_us / 1000;
-                    g_lab_ffl[g_lab_ffn][2] = dur_us / 1000; g_lab_ffl[g_lab_ffn][3] = playing; g_lab_ffn++;
+                    g_lab_ffl[g_lab_ffn][2] = dur_us / 1000; g_lab_ffl[g_lab_ffn][3] = playing; g_lab_ffl[g_lab_ffn][4] = g_lab_landms; g_lab_ffn++;
                     if (g_lab_ffp && !playing) { kd |= KEY_A; kh |= KEY_A; }   /* resume for the next round */
                     ff_log = 0; ff_next = nw + (u64)g_lab_ff * 1000;
                 } } }
@@ -5972,7 +6006,8 @@ static MoflexResult moflex_play_ring(const char *path) {
                 /* stop at the ends while held: past them the target ran on, and letting go (or turning
                  * back) had to unwind all of it */
                 if (seek_to_us < 0) seek_to_us = 0;
-                if (dur_us > 3000000 && seek_to_us > dur_us - 3000000) seek_to_us = dur_us - 3000000;
+                if (dur_us > 3000000 && seek_to_us > dur_us - 3000000)
+                    seek_to_us = st > 0 && cur_us > dur_us - 3000000 ? cur_us : dur_us - 3000000;
             }
             if (g_seek_dir * 8 + g_seek_lvl != was) dirty = 1;   /* the arrows' colour changed */
         }
@@ -6079,6 +6114,9 @@ static MoflexResult moflex_play_ring(const char *path) {
         }
         if (pv_hold && landing && s.land_done_seq == s.land_seq) {   /* the worker has landed */
             landing = 0;
+#ifdef LAB_AUTOPLAY
+            g_lab_landms = osGetTime() - g_lab_land0;
+#endif
             WORKER_LOCK();                       /* the worker is idle: take the ring back */
             s.pv_mode = 0; pv_hold = 0;
             if (s.land_ok) {
@@ -6119,6 +6157,10 @@ static MoflexResult moflex_play_ring(const char *path) {
              * keeps the still up and stays live -- a new touch cancels it */
             int64_t T = seek_to_us; if (T < 0) T = 0; if (dur_us > 0 && T > dur_us) T = dur_us;
             s.land_cancel = 0; s.land_T = T; s.land_floor = T > cur_us ? cur_us : -1;
+#ifdef LAB_AUTOPLAY
+            g_lab_land0 = osGetTime();
+#endif
+            s.land_exact = (T > cur_us ? T - cur_us : cur_us - T) <= SEEK_TAP_US + 100000;   /* one tap: exact */
             __sync_synchronize(); s.land_seq++;
             pv_disp = T; cur_us = T;             /* the knob stays where it was let go */
             LightEvent_Signal(&s.wake);
@@ -6805,9 +6847,9 @@ static MoflexResult moflex_play_ring(const char *path) {
                     fprintf(sf, "LAB stutter %d: frame #%ld  video %lld ms  gap %lld ms\n", i, (long)g_lab_st[i][0],
                             (long long)g_lab_st[i][1], (long long)g_lab_st[i][2]); 
                 for (int i = 0; i < g_lab_ffn; i++)
-                    fprintf(sf, "LAB ff: at %lld ms (of %lld) tapped +5 s -> 3 s later at %lld ms (moved %+lld ms) %s\n",
+                    fprintf(sf, "LAB ff: at %lld ms (of %lld) tapped +5 s -> 12 s later at %lld ms (moved %+lld ms) %s, landing took %lld ms\n",
                             g_lab_ffl[i][0], g_lab_ffl[i][2], g_lab_ffl[i][1], g_lab_ffl[i][1] - g_lab_ffl[i][0],
-                            g_lab_ffl[i][3] ? "playing" : "PAUSED");
+                            g_lab_ffl[i][3] ? "playing" : "PAUSED", g_lab_ffl[i][4]);
                 g_lab_ffn = 0;
                 for (int i = 0; i < g_lab_avn; i++)
                     fprintf(sf, "LAB avsync: wall %lld ms  sound %lld ms  sound-wall %+lld ms  sound queued %lld ms  speed %.2f\n",
