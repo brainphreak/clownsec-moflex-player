@@ -8000,7 +8000,7 @@ static int play_and_handle(const char *path, int origin) {
  * the engine's ring_stats line to sdmc:/lab/last.log, and chain-load back to the Moflex Lab Host --
  * so it never strands the console in the HOME Menu. */
 extern u64 g_lab_deadline;
-extern int g_lab_noq, g_lab_noflush, g_lab_noov, g_lab_sync, g_lab_fskip;
+extern int g_lab_noq, g_lab_noflush, g_lab_noov, g_lab_sync, g_lab_fskip, g_lab_ff, g_lab_ffp;
 /* libtest=<folder>: the REAL library code on a folder -- which files are episodes, how they group
  * into shows, their order, labels and the next-episode chain -- written to sdmc:/lab/last.log */
 static void lab_libtest(const char *dir) {
@@ -8092,6 +8092,8 @@ static void lab_autoplay(void) {
         else if (!strncmp(l, "noov=", 5)) g_lab_noov = atoi(l + 5);
         else if (!strncmp(l, "sync=", 5)) g_lab_sync = atoi(l + 5);
         else if (!strncmp(l, "fskip=", 6)) g_lab_fskip = atoi(l + 6);
+        else if (!strncmp(l, "ff=", 3)) g_lab_ff = atoi(l + 3);
+        else if (!strncmp(l, "ffp=", 4)) g_lab_ffp = atoi(l + 4);
         else if (!strncmp(l, "libtest=", 8)) { lab_libtest(l + 8); return; }
         else if (!strncmp(l, "dltest=", 7)) { lab_dltest(l + 7); dlt = 1; }
     }
