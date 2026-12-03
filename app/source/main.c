@@ -325,6 +325,17 @@ static int cmp_entry(const void *a, const void *b) {
 }
 static int s_filter_movies = 1;        /* when set, only show playable movies (moflex + movie CIAs) */
 static int s_manage_movies_only = 0;   /* manage-mode toggle (Y): all files vs movies only */
+static int s_show_ext = -1;            /* filesystem: show file extensions (L toggles; saved) */
+#define SHOWEXT_FILE "sdmc:/moflex_player/show_ext.txt"
+static int show_ext(void) {
+    if (s_show_ext < 0) { FILE *f = fopen(SHOWEXT_FILE, "r"); s_show_ext = 0;
+        if (f) { s_show_ext = fgetc(f) == '1'; fclose(f); } }
+    return s_show_ext;
+}
+static void show_ext_toggle(void) {
+    s_show_ext = !show_ext();
+    FILE *f = fopen(SHOWEXT_FILE, "w"); if (f) { fputc(s_show_ext ? '1' : '0', f); fclose(f); }
+}
 static int s_show_hidden = 0;          /* play-mode toggle (Y): reveal system/hidden folders + dotfiles */
 
 /* System / app folders hidden by default so the browser isn't cluttered with things that are
@@ -3761,8 +3772,9 @@ static void download_screen(void) {
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         int total = nsources + 2;   /* + URL download + add source */
         if (k & KEY_B) break;
-        if (k & KEY_DOWN) { m = (m + 1) % total; redraw = 1; }
-        if (k & KEY_UP)   { m = (m - 1 + total) % total; redraw = 1; }
+        { static int hd, hu;
+          if (nav_repeat(k, kh, NAV_DOWN, &hd)) { m = (m + 1) % total; redraw = 1; }
+          if (nav_repeat(k, kh, NAV_UP, &hu))   { m = (m - 1 + total) % total; redraw = 1; } }
         if (k & KEY_X && m >= BUILTIN_SOURCES && m < nsources) {   /* remove a user-added source */
             if (confirm("Remove this source?")) { remove_source(m); total = nsources + 2; if (m >= total) m = total - 1; }
             redraw = 1;
@@ -5076,8 +5088,9 @@ static int pick_moflex(const char *ciapath, const CiaMoflex *list, int n) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (k & KEY_B) return -1;
-        if (k & KEY_DOWN) { if (sel < n - 1) sel++; redraw = 1; }
-        if (k & KEY_UP)   { if (sel > 0) sel--; redraw = 1; }
+        { static int hd, hu;
+          if (nav_repeat(k, kh, NAV_DOWN, &hd)) { if (sel < n - 1) sel++; redraw = 1; }
+          if (nav_repeat(k, kh, NAV_UP, &hu))   { if (sel > 0) sel--; redraw = 1; } }
         if (k & KEY_A) return sel;
         touchPosition tp; hidTouchRead(&tp);
         if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmoved = 0; }
@@ -5536,6 +5549,7 @@ static void browser_draw_gfx(int mode) {
     if (manage && move_pending) ui_text(UI_W - 96, 9, 1, UI_NEONC, "MOVE ready");
     else if (!manage) ui_text(UI_W - 98, 9, 1, s_show_hidden ? UI_NEONP : UI_DIM,
                               s_show_hidden ? "Y: hide sys" : "Y: show all");
+    if (!manage) ui_text(UI_W - 98, 19, 1, show_ext() ? UI_NEONP : UI_DIM, show_ext() ? "L: hide .ext" : "L: show .ext");
     /* current path (tail-trimmed to fit) */
     char pth[64]; int mc = (UI_W - 20) / 8;
     if ((int)strlen(cwd) > mc) snprintf(pth, sizeof pth, "...%s", cwd + strlen(cwd) - (mc - 3));
@@ -5558,7 +5572,7 @@ static void browser_draw_gfx(int mode) {
         else if (is_moflex(entries[i].name)) icon_movie(18, ry + 3, UI_NEONC);
         else                        icon_file(18, ry + 3, UI_DIM);
         char disp[NAMELEN]; snprintf(disp, sizeof disp, "%s", entries[i].name);
-        if (!entries[i].is_dir && !manage) strip_ext(disp);   /* manage shows real filenames */
+        if (!entries[i].is_dir && !manage && !show_ext()) strip_ext(disp);   /* manage shows real filenames */
         int tx = 46, txr = UI_W - 16, ty = ry + (rh - 8) / 2, tw = ui_text_w(1, disp);
         u16 tc = selrow ? UI_WHITE : UI_INK;
         if (tw <= txr - tx) {
@@ -5627,6 +5641,7 @@ static int browser(int mode, char *sel_out, size_t sel_cap) {
                 sel = 0; scroll = 0; scan(); browser_redraw(mode); top_pending = 1; top_sel = -1;
             }
         }
+        if ((k & KEY_L) && mode == MODE_PLAY) { show_ext_toggle(); browser_redraw(mode); }
         if (k & KEY_R && move_pending) { do_paste(); browser_redraw(mode); }
         if (k & KEY_B) {
             if (at_root()) { if (mode == MODE_PLAY) branding_show(); return 0; }   /* leave -> home menu */
@@ -5706,7 +5721,7 @@ static int browser(int mode, char *sel_out, size_t sel_cap) {
             int nr = 0;
             if (nentries && sel >= scroll && sel < scroll + BR_ROWS) {
                 char d[NAMELEN]; snprintf(d, sizeof d, "%s", entries[sel].name);
-                if (!entries[sel].is_dir && mode == MODE_PLAY) strip_ext(d);
+                if (!entries[sel].is_dir && mode == MODE_PLAY && !show_ext()) strip_ext(d);
                 marquee_off(1000000 + sel, ui_text_w(1, d), (UI_W - 16) - 46, &nr);
             } else marquee_off(-2, 0, 0, &nr);
             if (nr) browser_redraw(mode);
@@ -5802,8 +5817,8 @@ static int custom_editor(void) {
         if (kd & KEY_SELECT) act = 2;
         if (kd & KEY_L) { elem = (elem + ne - 1) % ne; redraw = 1; }
         if (kd & KEY_R) { elem = (elem + 1) % ne;      redraw = 1; }
-        if (kd & KEY_UP)   { ch = (ch + 2) % 3; redraw = 1; }
-        if (kd & KEY_DOWN) { ch = (ch + 1) % 3; redraw = 1; }
+        if (kr & NAV_UP)   { ch = (ch + 2) % 3; redraw = 1; }
+        if (kr & NAV_DOWN) { ch = (ch + 1) % 3; redraw = 1; }
         if (kr & KEY_LEFT)  { theme_custom_set(elem, ch, theme_custom_get(elem, ch) - 3); redraw = 1; }
         if (kr & KEY_RIGHT) { theme_custom_set(elem, ch, theme_custom_get(elem, ch) + 3); redraw = 1; }
         if (kd & KEY_Y) { theme_custom_reset(); redraw = 1; }
@@ -5906,8 +5921,9 @@ static void themes_screen(void) {
             else sel = theme_current();
             redraw = 1;
         }
-        if (k & KEY_DOWN) { sel = (sel + 1) % n;     theme_set(sel); redraw = 1; }
-        if (k & KEY_UP)   { sel = (sel + n - 1) % n; theme_set(sel); redraw = 1; }
+        { static int hd, hu; u32 kh = hidKeysHeld();
+          if (nav_repeat(k, kh, NAV_DOWN, &hd)) { sel = (sel + 1) % n;     theme_set(sel); redraw = 1; }
+          if (nav_repeat(k, kh, NAV_UP, &hu))   { sel = (sel + n - 1) % n; theme_set(sel); redraw = 1; } }
         if (k & KEY_TOUCH) {
             touchPosition t; hidTouchRead(&t);
             int i = ((int)t.py - ROW_Y0) / ROW_H;
@@ -7795,13 +7811,15 @@ static int open_pick(void) {
     int sel = 0, redraw = 1;
     /* Plex sends H.264, which only a New 3DS decodes: an Old 3DS gets BIG TOP across the last row */
     bool isnew = false; APT_CheckNew3DS(&isnew);
+    int hd = 0, hu = 0;
     while (aptMainLoop()) {
         hidScanInput();
-        u32 k = hidKeysDown();
+        u32 k = hidKeysDown(), kh = hidKeysHeld();
+        int dn = nav_repeat(k, kh, NAV_DOWN, &hd), up = nav_repeat(k, kh, NAV_UP, &hu);
         if (k & KEY_B) return -1;
         if (!isnew) {
-            if (k & KEY_DOWN)  { if (sel < 4) sel++; redraw = 1; }
-            if (k & KEY_UP)    { if (sel > 0) sel--; redraw = 1; }
+            if (dn) { if (sel < 4) sel++; redraw = 1; }
+            if (up) { if (sel > 0) sel--; redraw = 1; }
             if (k & KEY_A) return sel == 4 ? 5 : sel;
             if (k & KEY_TOUCH) { touchPosition tp; hidTouchRead(&tp);
                 for (int i = 0; i < 5; i++) if (tp.py >= 40 + i * 39 && tp.py < 40 + i * 39 + 34)
@@ -7821,8 +7839,8 @@ static int open_pick(void) {
             continue;
         }
         /* five rows; the last is PLEX | BIG TOP side by side (sel 4 / 5) */
-        if (k & KEY_DOWN)  { if (sel < 4) sel++; redraw = 1; }
-        if (k & KEY_UP)    { if (sel == 5) sel = 3; else if (sel > 0) sel--; redraw = 1; }
+        if (dn) { if (sel < 4) sel++; redraw = 1; }
+        if (up) { if (sel == 5) sel = 3; else if (sel > 0) sel--; redraw = 1; }
         if (k & KEY_RIGHT) { if (sel == 4) sel = 5; else if (sel < 4) sel++; redraw = 1; }
         if (k & KEY_LEFT)  { if (sel == 5) sel = 4; else if (sel > 0) sel--; redraw = 1; }
         if (k & KEY_A) return sel;
