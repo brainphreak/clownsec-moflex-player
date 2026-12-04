@@ -13,16 +13,39 @@ static const char *base_of(const char *p) {
 }
 
 /* the movie's filename with its extension removed -> the moviedata key (kept verbatim so users
- * can author "<name>.nfo" to match their movie file). */
+ * can author "<name>.nfo" to match their movie file). Only a real video/season extension is cut:
+ * a TV show's key is its folder or show NAME, and "Mr. Robot" / "S.W.A.T." are not extensions
+ * (cutting at the last dot made "Mr. Robot" look for Mr.jpg, so its artwork never showed). */
+static int media_ext(const char *dot) {
+    static const char *const ext[] = { ".moflex", ".mp4", ".cia", ".3dsx", ".zip", ".m4v", ".mkv", ".avi" };
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) if (!strcasecmp(dot, ext[i])) return 1;
+    return 0;
+}
 static void stem_of(const char *moviepath, char *out, size_t cap) {
     snprintf(out, cap, "%s", base_of(moviepath));
     char *dot = strrchr(out, '.');
+    if (dot && dot != out && media_ext(dot)) *dot = 0;
+}
+/* the key builds before the fix cut at ANY last dot: still looked up, so art and info saved under
+ * it keep working. Empty when it is the same as the current key. */
+static void legacy_stem_of(const char *moviepath, char *out, size_t cap) {
+    char cur[192]; stem_of(moviepath, cur, sizeof cur);
+    snprintf(out, cap, "%s", base_of(moviepath));
+    char *dot = strrchr(out, '.');
     if (dot && dot != out) *dot = 0;
+    if (!strcmp(out, cur)) out[0] = 0;
 }
 
 static void data_path(const char *moviepath, const char *ext, char *out, size_t cap) {
     char stem[192]; stem_of(moviepath, stem, sizeof stem);
     snprintf(out, cap, "%s/%s%s", MOVIEDATA_DIR, stem, ext);
+}
+/* 0 = no legacy key for this path */
+static int legacy_path(const char *moviepath, const char *ext, char *out, size_t cap) {
+    char stem[192]; legacy_stem_of(moviepath, stem, sizeof stem);
+    if (!stem[0]) return 0;
+    snprintf(out, cap, "%s/%s%s", MOVIEDATA_DIR, stem, ext);
+    return 1;
 }
 
 static int file_exists(const char *p) {
@@ -30,21 +53,26 @@ static int file_exists(const char *p) {
     return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+/* a moviedata file for this title: the current key's, else the pre-fix key's (out = the hit) */
+static int find_data(const char *moviepath, const char *ext, char *out, size_t cap) {
+    data_path(moviepath, ext, out, cap);
+    if (file_exists(out)) return 1;
+    return legacy_path(moviepath, ext, out, cap) && file_exists(out);
+}
 /* "Complete" = has BOTH a description (.nfo) AND a poster -- so the batch scan skips a title
  * only when it truly has art + info, and retries anything still missing a poster. */
 int movieinfo_have(const char *moviepath) {
     char p[320];
-    data_path(moviepath, ".nfo", p, sizeof p); if (!file_exists(p)) return 0;   /* need description */
-    data_path(moviepath, ".p565", p, sizeof p); if (file_exists(p)) return 1;   /* need a poster */
-    data_path(moviepath, ".jpg",  p, sizeof p); if (file_exists(p)) return 1;
-    data_path(moviepath, ".png",  p, sizeof p); if (file_exists(p)) return 1;
-    return 0;
+    if (!find_data(moviepath, ".nfo", p, sizeof p)) return 0;                  /* need description */
+    return find_data(moviepath, ".p565", p, sizeof p) || find_data(moviepath, ".jpg", p, sizeof p) ||
+           find_data(moviepath, ".png", p, sizeof p);                          /* need a poster */
 }
 
 int movieinfo_load(const char *moviepath, CatEntry *out) {
     memset(out, 0, sizeof *out);
     out->is3d = -1;   /* unknown unless the .nfo says so -> caller falls back to the filename */
-    char p[320]; data_path(moviepath, ".nfo", p, sizeof p);
+    char p[320];
+    if (!find_data(moviepath, ".nfo", p, sizeof p)) return 0;
     FILE *f = fopen(p, "rb");
     if (!f) return 0;
     char line[512];
@@ -71,16 +99,16 @@ int movieinfo_load(const char *moviepath, CatEntry *out) {
     return 1;
 }
 
-int movieinfo_poster(const char *moviepath, u16 *out, int pw, int ph) {
+/* one key's poster: its decoded .p565 cache, else its .jpg/.png decoded and cached as .p565 */
+static int poster_at(const char *stem_path_noext, u16 *out, int pw, int ph) {
     size_t need = (size_t)pw * ph * sizeof(u16);
-    char cache[320]; data_path(moviepath, ".p565", cache, sizeof cache);
-
+    char cache[320], img[320];
+    snprintf(cache, sizeof cache, "%s.p565", stem_path_noext);
     FILE *cf = fopen(cache, "rb");                    /* decoded-cache hit -> straight read */
     if (cf) { size_t rd = fread(out, 1, need, cf); fclose(cf); if (rd == need) return 1; }
 
-    char img[320];                                    /* else decode a sidecar image and cache it */
-    data_path(moviepath, ".jpg", img, sizeof img);
-    if (!file_exists(img)) { data_path(moviepath, ".png", img, sizeof img); if (!file_exists(img)) return 0; }
+    snprintf(img, sizeof img, "%s.jpg", stem_path_noext);   /* else decode a sidecar image */
+    if (!file_exists(img)) { snprintf(img, sizeof img, "%s.png", stem_path_noext); if (!file_exists(img)) return 0; }
     if (!poster_decode_file(img, out, pw, ph)) return 0;
 
     mkdir("sdmc:/moflex_player", 0777);
@@ -88,6 +116,13 @@ int movieinfo_poster(const char *moviepath, u16 *out, int pw, int ph) {
     FILE *wf = fopen(cache, "wb");
     if (wf) { fwrite(out, 1, need, wf); fclose(wf); }
     return 1;
+}
+
+int movieinfo_poster(const char *moviepath, u16 *out, int pw, int ph) {
+    char base[320];
+    data_path(moviepath, "", base, sizeof base);      /* the current key first, all of it ... */
+    if (poster_at(base, out, pw, ph)) return 1;
+    return legacy_path(moviepath, "", base, sizeof base) && poster_at(base, out, pw, ph);   /* ... then the old one */
 }
 
 void movieinfo_save(const char *moviepath, const CatEntry *e, const u16 *poster, int pw, int ph) {

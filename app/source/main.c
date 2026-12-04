@@ -3419,6 +3419,18 @@ static void draw_status(int x, int y, int st) {
     }
 }
 
+/* A library row's poster. A TV show's own art is keyed by its folder -- or, when several shows share
+ * one folder, by the show's name -- so art made for the folder stopped showing the moment a second
+ * show joined it, while each episode (keyed by its own file) still had its picture. A show with
+ * nothing under its own key now borrows its first episode's poster. */
+static int lib_entry_poster(const CatEntry *e, u16 *poster) {
+    if (movieinfo_poster(e->url, poster, POSTER_W, POSTER_H)) return 1;
+    if (e->is_zip != 2) return 0;
+    char ep[PATHLEN + NAMELEN];
+    if (!show_first_episode(e, ep, sizeof ep)) return 0;
+    if (!movieinfo_have(ep)) trailer_import_movieinfo(ep);   /* a SUPER MOFLEX carries its own (local read) */
+    return movieinfo_poster(ep, poster, POSTER_W, POSTER_H);
+}
 static int library_list(const char *filt_cat, const char *filt_genre, u16 *poster, int *sortmode, char *out, size_t cap) {
     /* remember where we are so BACK from the player can reopen this exact list */
     snprintf(s_lib_last_cat, sizeof s_lib_last_cat, "%s", filt_cat);
@@ -3539,7 +3551,7 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
          * only once the list has settled and no nav key is held / no drag is in progress. */
         int scrolling = (kh & (NAV_UP | NAV_DOWN)) || td;
         if (!scrolling && phave == 0 && ++settle >= 4) {
-            phave = (poster && movieinfo_poster(g_lib[idx[csel]].url, poster, POSTER_W, POSTER_H)) ? 1 : 2;
+            phave = (poster && lib_entry_poster(&g_lib[idx[csel]], poster)) ? 1 : 2;
             redraw = 1;
         }
         {   /* reveal-then-reset marquee of the selected title */
