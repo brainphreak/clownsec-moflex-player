@@ -24,7 +24,7 @@ void bt_cfg_save(const BtCfg *c);
 
 /* one row of a list: library, movie, show, season or episode */
 typedef struct {
-    char type[8];        /* "lib" "movie" "show" "season" "episode" "group" (a film + its extras;
+    char type[16];       /* "lib" "movie" "show" "season" "episode" "group" (a film + its extras;
                           * episodes = how many extras) */
     char id[40];
     char title[96];
