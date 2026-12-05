@@ -99,6 +99,7 @@ static int bt_xfer(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t
 }
 /* GET (post=1: POST) base+path; body in *out. Returns the HTTP status, -1 when unreachable. */
 static long g_req_timeout;               /* seconds for the next bt_req (0 = its quick/normal default) */
+void bt_set_timeout(long sec) { g_req_timeout = sec; }
 static long bt_req(const char *base, const char *client, const char *path, char **out, int post, int quick) {
     *out = NULL;
     if (!downloader_init()) { snprintf(g_err, sizeof g_err, "Network is not available."); return -1; }
@@ -142,6 +143,8 @@ static long bt_req(const char *base, const char *client, const char *path, char 
                                                              : "Big Top needs its access key from outside\nthe home: Big Top > server > ENTER ADDRESS.");
     else if (code == 403) snprintf(g_err, sizeof g_err, "Big Top refused: remote access is off.\nTurn it on in Big Top's Settings at home.");
     else if (code == 429) snprintf(g_err, sizeof g_err, "Too many wrong keys: Big Top shut this\nconnection out for 5 minutes.");
+    else if (code >= 400 && m.p && m.p[0] && m.p[0] != '<' && m.p[0] != '{')   /* Big Top's own words */
+        snprintf(g_err, sizeof g_err, "%.200s", m.p);
     else if (code >= 400) snprintf(g_err, sizeof g_err, "Big Top answered HTTP %ld.", code);
     *out = m.p;
     return code;

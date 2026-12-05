@@ -7680,7 +7680,7 @@ static int bt_browse(void) {
     }
     s_bt_cfg = c;
     s_bt_srv_ok = bt_ping(c.url, &s_bt_srv);   /* what it can do (2D to 3D); quick */
-    static char path[6][128], ttl[6][96], filt[6][64];
+    static char path[6][320], ttl[6][96], filt[6][64];
     int depth = 0, presel[6] = { 0 };
     BtItem *lst[6] = { 0 }; int lstn[6] = { 0 };
     for (int d = 0; d < 6; d++) filt[d][0] = 0;
@@ -7698,6 +7698,10 @@ static int bt_browse(void) {
         if (!lst[depth]) {
             msg_screen_nowait(ttl[depth], "Loading...\n\nB: cancel");
             BtItem *got = NULL;
+            if (!strncmp(path[depth], "/api/youtube/", 13)) {     /* YouTube answers in a few seconds; the first time, a minute */
+                msg_screen_nowait(ttl[depth], "Asking YouTube...\n\nThe first search takes a minute: Big Top\nsets YouTube up.\n\nB: cancel");
+                bt_set_timeout(240);
+            }
             int k = depth == 0 ? bt_libraries(&c, &got) : bt_list(&c, path[depth], &got);
             if (k < 0 && bt_cancelled()) { free(got); if (depth == 0) BT_DONE(0); BT_UP(); continue; }   /* B: back out */
             if (k < 0) {
@@ -7783,6 +7787,39 @@ static int bt_browse(void) {
         sel = map[sel]; free(map);
         presel[depth] = sel;
         BtItem pick = it[sel];
+        if (!strcmp(pick.type, "ytsearch")) {                      /* the YouTube library's first row */
+            static char q[200];
+            if (!kbd_text("Search YouTube, or type a link", q, sizeof q) || depth >= 5) continue;
+            depth++; presel[depth] = 0; filt[depth][0] = 0;
+            fset[depth] = 1; fauto[depth] = 1; fstart[depth] = 0; fcat[depth] = -1; fgen[depth][0] = 0;
+            free(lst[depth]); lst[depth] = NULL;
+            int o = snprintf(path[depth], sizeof path[depth], "/api/youtube/search?q=");
+            for (const unsigned char *p = (const unsigned char *)q; *p && o < (int)sizeof path[depth] - 4; p++) {
+                if (isalnum(*p) || strchr("-_.~", *p)) path[depth][o++] = (char)*p;
+                else o += snprintf(path[depth] + o, sizeof path[depth] - (size_t)o, "%%%02X", *p);
+            }
+            path[depth][o] = 0;
+            snprintf(ttl[depth], sizeof ttl[depth], "YouTube: %.80s", q);
+            continue;
+        }
+        if (!strcmp(pick.type, "ytvideo")) {                       /* a search's video: into the library, then play */
+            msg_screen_nowait("YOUTUBE", "Getting the video ready...\n\nB: cancel");
+            char p[64]; snprintf(p, sizeof p, "/api/youtube/item/%s", pick.id);
+            bt_set_timeout(120);
+            BtItem *got = NULL; int k = bt_list(&c, p, &got);
+            if (k == 1) {
+                for (int d = 0; d < depth; d++)                    /* the YouTube library lists it now */
+                    if (!strcmp(path[d], "/api/libraries/youtube")) { free(lst[d]); lst[d] = NULL; }
+                char title[128]; snprintf(title, sizeof title, "%s", got[0].title);
+                BtItem v = got[0]; free(got);
+                if (bt_play(&c, &v, title)) BT_DONE(1);
+            } else {
+                free(got);
+                if (!bt_cancelled()) msg_screen("YOUTUBE", k < 0 ? bt_error() : "YouTube didn't give this video.");
+            }
+            free(lst[depth]); lst[depth] = NULL;                   /* reload: "in your library" */
+            continue;
+        }
         if (!strcmp(pick.type, "movie") || !strcmp(pick.type, "episode")) {
             char title[128];
             if (!strcmp(pick.type, "episode") && depth >= 2)       /* "Show S01E02 Title": unique per video */

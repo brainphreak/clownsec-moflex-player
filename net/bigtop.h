@@ -76,6 +76,8 @@ int  bt_libraries(const BtCfg *c, BtItem **out);                 /* count, or -1
 int  bt_list(const BtCfg *c, const char *path, BtItem **out);
 int  bt_item(const BtCfg *c, const char *id, BtItem *out);       /* fresh details (resume point) */
 const char *bt_error(void);
+/* the next request may take this long (seconds): a YouTube search, the first time Big Top fetches yt-dlp */
+void bt_set_timeout(long sec);
 
 void bt_poster_url(const BtCfg *c, const BtItem *it, int w, int h, char *out, int cap);
 
