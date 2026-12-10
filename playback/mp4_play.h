@@ -44,7 +44,13 @@ typedef struct {
     int         (*set_sub)(void *ctx, int idx, long long now_us, char *path, int cap);
     int         live;         /* a live picture (Big Top mirroring): no seeking, a short start-up
                                * buffer, a restart picks up "now", and no resume point */
+    /* watching together (NULL: not): each frame, what the party wants (STREAM_PARTY_* flags, with
+     * *seek_us / *play); and the viewer's own play, pause or seek, which becomes the party's */
+    int         (*party_tick)(void *ctx, long long cur_us, int playing, int loading, long long *seek_us, int *play);
+    void        (*party_local)(void *ctx, int playing, long long pos_us);
 } StreamSrc;
+#define STREAM_PARTY_PLAY 1
+#define STREAM_PARTY_SEEK 2
 #define STREAM_SUB_FILE    1   /* load the file in path */
 #define STREAM_SUB_ARRIVE  2   /* cues will come through subs_take: start empty */
 #define STREAM_SUB_BURN    4   /* burned in by the server from now on */

@@ -31,6 +31,7 @@
 #include "branding.h"
 #include "store.h"
 #include "plex.h"
+#include "btparty.h"
 #include "bigtop.h"
 #include "httpfile.h"
 #include "livemoflex.h"   /* live_set_wait_hook */
@@ -7295,6 +7296,16 @@ static void bts_report(void *ctx, const char *state, long long pos_us) {
     if (!strcmp(state, "stopped")) { bt_rep_thread(r); return; }   /* the last word: wait for it */
     if (!threadCreate(bt_rep_thread, r, 16 * 1024, 0x3F, -2, true)) free(r);
 }
+/* watching together: the party this playback follows ("" = none) */
+static char s_party[8];
+static int bts_party_tick(void *ctx, long long cur_us, int playing, int loading, long long *seek_us, int *play) {
+    (void)ctx;
+    int f = btp_tick(cur_us, playing, loading, seek_us, play), out = 0;
+    if (f & BTP_PLAY) out |= STREAM_PARTY_PLAY;
+    if (f & BTP_SEEK) out |= STREAM_PARTY_SEEK;
+    return out;
+}
+static void bts_party_local(void *ctx, int playing, long long pos_us) { (void)ctx; btp_local(playing, pos_us); }
 static const char *bts_error(void *ctx) {
     BtPlay *p = (BtPlay *)ctx;
     return p->err[0] ? p->err : "Big Top didn't send the video. Is FFmpeg working on the Big Top computer?";
@@ -7320,7 +7331,10 @@ static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char
     if (!bt_tracks(c, it->id, &p.t)) { if (!bt_cancelled()) msg_screen("BIG TOP", bt_error()); return MOFLEX_QUIT_BACK; }
     if (p.t.err[0]) { msg_screen("BIG TOP", p.t.err); return MOFLEX_QUIT_BACK; }
     long long start = 0;
-    if (!it->live && pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
+    if (s_party[0]) {                                     /* watching together: where the others are */
+        msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
+        if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return MOFLEX_QUIT_BACK; }
+    } else if (!it->live && pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
         long t = (long)(pos_ms / 1000);
         char m[80]; snprintf(m, sizeof m, "Resume from %ld:%02ld:%02ld?", t / 3600, (t / 60) % 60, t % 60);
         int a = prompt2(title, m, "RESUME", "START OVER");
@@ -7376,7 +7390,12 @@ static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char
                     NULL,
                     p.nsub, pick, (const char (*)[48])p.sname, bts_set_sub };
     s.live = it->live;
+    if (btp_active()) {                                   /* in step: from where the party is right now */
+        s.start_us = btp_pos_ms() * 1000;
+        s.party_tick = bts_party_tick; s.party_local = bts_party_local;
+    }
     MoflexResult r = stream_play(&s);
+    btp_leave();
     consoleInit(GFX_BOTTOM, NULL);
     gfxSetDoubleBuffering(GFX_BOTTOM, false);
     branding_show();
@@ -7825,6 +7844,20 @@ static int bt_browse(void) {
             if (!strcmp(pick.type, "episode") && depth >= 2)       /* "Show S01E02 Title": unique per video */
                 snprintf(title, sizeof title, "%s S%02dE%02d %s", ttl[depth - 1], pick.season, pick.episode, pick.title);
             else snprintf(title, sizeof title, "%s", pick.title);
+            if (pick.party[0]) {                                   /* Watching together: join, in step */
+                bool isn = false; APT_CheckNew3DS(&isn);
+                if (!pick.stream || !isn) {
+                    msg_screen("WATCHING TOGETHER", !isn ? "Watching together needs a New 3DS\n(for now)."
+                                                         : "This video is a moflex file: watching\ntogether works with streamed videos\n(MP4, MKV, YouTube) for now.");
+                    continue;
+                }
+                snprintf(s_party, sizeof s_party, "%s", pick.party);
+                int done = bt_play(&c, &pick, title);
+                s_party[0] = 0;
+                if (done) BT_DONE(1);
+                free(lst[depth]); lst[depth] = NULL;               /* reload: who is still watching */
+                continue;
+            }
             if (bt_play(&c, &pick, title)) BT_DONE(1);
             free(lst[depth]); lst[depth] = NULL;                   /* reload: watched marks, resume points */
         } else if (depth < 5) {

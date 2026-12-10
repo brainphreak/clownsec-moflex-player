@@ -1162,6 +1162,8 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
     int quit = 0, was_paused = 0, vol_dirty = 0, tseek = 0, tpress = 0;
     int scrubbing = 0, vol_drag = 0; int64_t scrub_us = 0;
     int want_seek = 0; int64_t seek_to = 0;
+    int seek_user = 0;                    /* the pending seek is the viewer's (watching together: the party's too) */
+    int party_play = -1;                  /* after the party's seek: playing or paused, as the party is */
     int dirty = 1, dirty2 = 0, last_sec = -1, drops = 0;
     u64 behind_since = 0, last_report = osGetTime();
     /* every 2 s into the stream log: what arrived, what was decoded and shown, and the clock */
@@ -1228,14 +1230,17 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
                 int sdir = (kh & KEY_RIGHT) ? 1 : (kh & KEY_LEFT) ? -1 : tseek;
                 int64_t st = kit_seek_hold(sdir, (kd & (KEY_RIGHT | KEY_LEFT)) || tpress, &dirty);
                 tpress = 0;
-                if (st && !src->live) { seek_to = (want_seek ? seek_to : cur_us) + st; want_seek = 1; dirty = 1;
+                if (st && !src->live) { seek_to = (want_seek ? seek_to : cur_us) + st; want_seek = 1; seek_user = 1; dirty = 1;
                           if (seek_to < 0) seek_to = 0;   /* stop at the ends while held */
                           if (dur_us > 3000000 && seek_to > dur_us - 3000000) seek_to = dur_us - 3000000; }
             }
-            if (toggle) { g_playing = !g_playing; dirty = 1; }
+            if (toggle) {
+                g_playing = !g_playing; dirty = 1;
+                if (src->party_local && !want_seek) src->party_local(src->ctx, g_playing, cur_us);
+            }
             if (scrubbing) {
                 if (kh & KEY_TOUCH) { scrub_us = kit_scrub_us(tp.px, dur_us); dirty = 1; }
-                else { if (!src->live) { seek_to = scrub_us; want_seek = 1; } scrubbing = 0; }
+                else { if (!src->live) { seek_to = scrub_us; want_seek = 1; seek_user = 1; } scrubbing = 0; }
             }
             if (vol_drag) {
                 if (kh & KEY_TOUCH) { if (kit_vol_drag(tp.py)) vol_dirty = 1; dirty = 1; }
@@ -1243,6 +1248,20 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             }
         }
         if (quit) break;
+
+        /* watching together: what the party wants -- someone else played, paused or seeked, or
+         * this 3DS fell behind (a stall): a new stream where the party is */
+        if (src->party_tick && !src->live && !scrubbing && !tseek && !(kh & (KEY_LEFT | KEY_RIGHT))) {
+            long long ps = 0; int pp = 0;
+            int pf = src->party_tick(src->ctx, want_seek ? seek_to : cur_us, g_playing, gate || rebuf, &ps, &pp);
+            if ((pf & STREAM_PARTY_SEEK) && !want_seek) {
+                seek_to = ps; want_seek = 1; seek_user = 0; party_play = pp; dirty = 1;
+                plex_log("party: to %lld ms (%s)", ps / 1000, pp ? "playing" : "paused");
+            } else if ((pf & STREAM_PARTY_PLAY) && !want_seek) {
+                g_playing = pp; dirty = 1;
+                plex_log("party: %s at %lld ms", pp ? "play" : "pause", cur_us / 1000);
+            }
+        }
 
         /* Burned-in subtitles are part of the picture, so the player's switch (Y, or the CC menu's
          * on/off) can only take effect by asking the server for the stream again, with or
@@ -1301,6 +1320,9 @@ static MoflexResult stream_play_once(const StreamSrc *src, long long *restart_at
             hs = src->open(src->ctx, seek_to, fmt);
             if (!hs) { snprintf(why, sizeof why, "%s", src->error ? src->error(src->ctx) : "The stream could not restart."); break; }
             g_playing = 1; want_seek = 0; behind_since = 0; rebuf = 0;
+            if (seek_user && src->party_local) src->party_local(src->ctx, 1, seek_to);   /* a seek resumes */
+            if (party_play == 0) g_playing = 0;       /* the party is paused there */
+            seek_user = 0; party_play = -1;
             GATE_ARM();
             dirty = 1;
         }

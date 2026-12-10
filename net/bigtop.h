@@ -41,6 +41,7 @@ typedef struct {
     int  live;                    /* mirroring: a live picture -- no end, no seeking, no resume point */
     int  mouse;                   /* mirroring: the 3DS can steer the computer's mouse ... */
     char token[40];               /* ... with this token (fresh from bt_item) */
+    char party[8];                /* Watching together: the party's code (join it: play in step) */
 } BtItem;
 
 /* a streamed video's tracks (GET /api/items/<id>) */
@@ -51,7 +52,10 @@ typedef struct {
     char bname[8][48];
     char err[160];                /* why it can't stream now ("needs FFmpeg..."), "" = it can */
 } BtTracks;
-int  bt_tracks(const BtCfg *c, const char *id, BtTracks *t);     /* 1 = read */
+int  bt_tracks(const BtCfg *c, const char *id, BtTracks *t);
+/* a request from any thread (no buttons read, no shared state): method "GET" / "POST" / "DELETE",
+ * body JSON or NULL; the reply in *out (free it). Returns the HTTP status, -1 unreachable. */
+long bt_call(const BtCfg *c, const char *method, const char *path, const char *body, char **out);     /* 1 = read */
 /* The transcoded stream from at_ms: MPEG-TS of H.264 + AAC. fmt = the player's layout (non-zero:
  * a 3D-sized frame); audio / burn = track indexes (-1 = default / none). */
 #include "httpstream.h"

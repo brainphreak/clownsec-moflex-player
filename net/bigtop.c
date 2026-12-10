@@ -150,6 +150,33 @@ static long bt_req(const char *base, const char *client, const char *path, char 
     return code;
 }
 
+long bt_call(const BtCfg *c, const char *method, const char *path, const char *body, char **out) {
+    *out = NULL;
+    if (!downloader_init()) return -1;
+    CURL *e = curl_easy_init(); if (!e) return -1;
+    char url[512]; snprintf(url, sizeof url, "%s%s", c->url, path);
+    bt_add_key(url, sizeof url);
+    char ch[64]; snprintf(ch, sizeof ch, "X-BigTop-Client: %s", c->client);
+    struct curl_slist *hl = curl_slist_append(NULL, ch);
+    if (body) hl = curl_slist_append(hl, "Content-Type: application/json");
+    Mem m = { 0 };
+    curl_easy_setopt(e, CURLOPT_URL, url);
+    curl_easy_setopt(e, CURLOPT_HTTPHEADER, hl);
+    if (strcmp(method, "GET")) curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, method);
+    if (body) curl_easy_setopt(e, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 4L);
+    curl_easy_setopt(e, CURLOPT_TIMEOUT, 6L);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_mem);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, &m);
+    CURLcode rc = curl_easy_perform(e);
+    long code = 0; curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(hl); curl_easy_cleanup(e);
+    if (rc != CURLE_OK) { free(m.p); return -1; }
+    *out = m.p;
+    return code;
+}
+
 static void js(cJSON *o, const char *k, char *dst, size_t cap) {
     cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
     if (cJSON_IsString(v) && v->valuestring) snprintf(dst, cap, "%s", v->valuestring);
@@ -174,6 +201,7 @@ static void fill(BtItem *it, cJSON *e) {
     it->conv3d = (int)jn(e, "conv3d");
     it->live = (int)jn(e, "live");
     it->mouse = (int)jn(e, "mouse"); js(e, "inputToken", it->token, sizeof it->token);
+    js(e, "party", it->party, sizeof it->party);
 }
 static int fill_array(cJSON *arr, BtItem **out, const char *force_type) {
     int n = cJSON_GetArraySize(arr);
