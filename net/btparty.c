@@ -22,6 +22,9 @@ static struct {
     int send_local, l_playing; long long l_pos_ms;
     int send_wait, wait_now, wait_sent;
     u64 quiet_until;            /* after this 3DS's own change: no corrections until the party has it */
+    /* after any seek: the first settled difference is the landing's own error (a moflex lands on a
+     * keyframe, up to a few seconds early) -- kept as the baseline, not chased with another seek */
+    int measure; long long bias_ms;
 } P;
 
 #define DRIFT_MS 2500           /* further off than this: go to where the party is */
@@ -95,7 +98,9 @@ int btp_join(const BtCfg *c, const char *code) {
     memset(&P.c, 0, sizeof P.c);
     P.c = *c; snprintf(P.code, sizeof P.code, "%s", code);
     P.known = P.ended = P.send_local = P.send_wait = P.wait_now = P.wait_sent = 0;
-    P.quiet_until = 0; P.quit = 0;
+    P.quiet_until = 0; P.quit = 0; P.measure = 1; P.bias_ms = 0;   /* the start is a seek too */
+    /* the others wait from now: opening the video takes seconds (an Old 3DS longer) */
+    P.wait_now = 1; P.send_wait = 1;
     unlock();
     call("GET", NULL);                       /* joined, and where it is */
     if (!P.known || P.ended) return 0;
@@ -120,10 +125,12 @@ long long btp_pos_ms(void) { lock(); long long p = pos_now(); unlock(); return p
 void btp_local(int playing, long long pos_us) {
     if (!P.on) return;
     lock();
+    long long was = pos_now(), jump = pos_us / 1000 - was;
     P.send_local = 1; P.l_playing = playing; P.l_pos_ms = pos_us / 1000;
     /* the clock here until the party answers with it */
     P.playing = playing; P.held = 0; P.pos_ms = pos_us / 1000; P.at_ms = osGetTime();
     P.quiet_until = osGetTime() + QUIET_MS;
+    if (jump > 1000 || jump < -1000) { P.measure = 1; P.bias_ms = 0; }   /* a seek: measure its landing */
     unlock();
 }
 
@@ -140,9 +147,15 @@ int btp_tick(long long cur_us, int playing, int loading, long long *seek_us, int
     if (P.known && !P.ended && !loading && osGetTime() >= P.quiet_until) {
         int want = P.playing && !P.held;
         long long pp = pos_now(), d = cur_us / 1000 - pp;
+        if (P.measure) {
+            P.measure = 0;
+            if (d <= 3 * DRIFT_MS && d >= -3 * DRIFT_MS) P.bias_ms = d;
+        }
+        d -= P.bias_ms;
         if (d > DRIFT_MS || d < -DRIFT_MS) {
             *seek_us = pp * 1000; *play = want; fl |= BTP_SEEK;
             P.quiet_until = osGetTime() + QUIET_MS;   /* (it loads, then waits for the party's word) */
+            P.measure = 1; P.bias_ms = 0;
         } else if (want != playing) {
             *play = want; fl |= BTP_PLAY;
         }

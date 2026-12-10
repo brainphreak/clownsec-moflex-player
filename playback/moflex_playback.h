@@ -50,6 +50,13 @@ void moflex_set_idle_step_hook(const char *(*fn)(int dir));
  * server tested too slow (shown with a warning). Set before playing a Big Top video, 0 after. */
 void moflex_conv3d_set(int v);
 void moflex_live_set(int on);   /* the next playback is a live picture (Big Top mirroring) */
+/* Watching together (Big Top party): set before playing, NULL after. tick runs each frame with
+ * where this 3DS is, whether it plays and whether it is loading (the party waits for it), and
+ * answers MOFLEX_PARTY_* flags; local is told when the viewer here plays, pauses or seeks. */
+#define MOFLEX_PARTY_PLAY 1   /* set playing to *play */
+#define MOFLEX_PARTY_SEEK 2   /* go to *seek_us, then play or not as *play says */
+void moflex_party_set(int (*tick)(long long cur_us, int playing, int loading, long long *seek_us, int *play),
+                      void (*local)(int playing, long long pos_us));
 /* Big Top mirroring: its own bottom screen (status, 2D / 2D->3D / SBS 3D) and the circle pad as the
  * computer's mouse. host/token from the server (token "" or mouse 0: no mouse). */
 void mirror_setup(const char *host, const char *token, int mouse, int can_conv, const char *title);

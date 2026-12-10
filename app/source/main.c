@@ -5497,7 +5497,8 @@ static MoflexResult play_movie(const char *path) {
         }
     }
     { long long rp = moflex_resume_get(path);   /* pre-played -> resume, start fresh, or back out */
-      if (rp > 3000000) {
+      if (remote && btp_active()) msg_screen_nowait(g_now_playing, "Catching up with the others...\n\nB: cancel");
+      else if (rp > 3000000) {   /* (watching together: where the party is, no question) */
           int rc = resume_prompt(g_now_playing, rp);
           if (rc < 0) { cia_clear_selection(); branding_show(); return MOFLEX_QUIT_BACK; }   /* B -> back */
           if (rc == 0) moflex_resume_clear(path);                                            /* start over */
@@ -7460,6 +7461,12 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     msg_screen_nowait(title, "Getting the video's details...\n\nB: cancel");
     long long pos_ms = bt_item(c, it->id, &fresh) ? fresh.pos : it->pos;
     if (bt_cancelled()) return 0;
+    int party = 0;
+    if (s_party[0]) {                                     /* watching together: where the others are */
+        msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
+        if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return 0; }
+        party = 1; pos_ms = btp_pos_ms();
+    }
     if (live) {
         int fmt = 0;                                      /* the frame's shape, the Format row's choice over it */
         if (it->is3d) fmt = !strcmp(it->layout, "fsbs") ? 1 : 2;
@@ -7468,10 +7475,10 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
         long long dur_ms = it->dur > 0 ? it->dur : (long long)it->runtime * 60000;
         /* the stream starts where playback will: the resume point, so the engine's resume seek
          * lands on the stream's own start instead of restarting the encoder */
-        bt_live_arm(it->id, fmt, dur_ms, pos_ms > 10000 ? pos_ms : 0);
+        bt_live_arm(it->id, fmt, dur_ms, pos_ms > (party ? 0 : 10000) ? pos_ms : 0);
         moflex_live_fmt_set(fmt);                         /* VIDEO > Format can change it while playing */
     }
-    if (pos_ms > 10000 && !it->live) moflex_resume_save(path, pos_ms * 1000);
+    if (pos_ms > (party ? 0 : 10000) && !it->live) moflex_resume_save(path, pos_ms * 1000);
     else moflex_resume_clear(path);
     /* subtitle files beside the video on the server: into moviedata/ under the video's name, where
      * the player looks for a movie's subtitles -- the default track (or the preferred language)
@@ -7516,8 +7523,14 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     g_play_to_browser = 1;
     moflex_watched_set(path, 0);      /* the engine sets it again when this playback finishes */
     moflex_live_set(it->live);
+    if (party) {                                          /* in step: from where the party is right now */
+        long long now_ms = btp_pos_ms();                  /* (it has waited for this 3DS since the join) */
+        if (now_ms > 0) moflex_resume_save(path, now_ms * 1000); else moflex_resume_clear(path);
+        moflex_party_set(btp_tick, btp_local);            /* BTP_PLAY/SEEK == MOFLEX_PARTY_PLAY/SEEK */
+    }
     MoflexResult r = play_movie(path);
     moflex_live_set(0);
+    if (party) { moflex_party_set(NULL, NULL); btp_leave(); }
     int open_cut = moflex_open_cancelled();
     moflex_open_cancellable(0);
     bt_live_disarm();
@@ -7845,12 +7858,6 @@ static int bt_browse(void) {
                 snprintf(title, sizeof title, "%s S%02dE%02d %s", ttl[depth - 1], pick.season, pick.episode, pick.title);
             else snprintf(title, sizeof title, "%s", pick.title);
             if (pick.party[0]) {                                   /* Watching together: join, in step */
-                bool isn = false; APT_CheckNew3DS(&isn);
-                if (!pick.stream || !isn) {
-                    msg_screen("WATCHING TOGETHER", !isn ? "Watching together needs a New 3DS\n(for now)."
-                                                         : "This video is a moflex file: watching\ntogether works with streamed videos\n(MP4, MKV, YouTube) for now.");
-                    continue;
-                }
                 snprintf(s_party, sizeof s_party, "%s", pick.party);
                 int done = bt_play(&c, &pick, title);
                 s_party[0] = 0;

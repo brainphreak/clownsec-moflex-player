@@ -2969,6 +2969,11 @@ static int g_fmt_conv = 0;
 void moflex_conv3d_set(int v) { g_fmt_conv = v; }
 /* a live picture (Big Top mirroring): no seeking, a short pre-roll, no resume point or watched mark */
 void moflex_live_set(int on) { g_live_mode = on; }
+static int  (*g_party_tick)(long long, int, int, long long *, int *);
+static void (*g_party_local)(int, long long);
+void moflex_party_set(int (*tick)(long long, int, int, long long *, int *), void (*local)(int, long long)) {
+    g_party_tick = tick; g_party_local = local;
+}
 int  moflex_conv3d_get(void) { return g_fmt_conv; }
 int  moflex_live_fmt_get(void) { return g_live_fmt; }
 static int g_view_sel = 0, g_view_rep = 0;
@@ -5683,6 +5688,7 @@ static MoflexResult moflex_play_ring(const char *path) {
     u64 sd_land_t = 0; long sd_shown0 = 0; int sd_stuck_logged = 0;   /* "no new frame 2 s after a landing" */
     int vol_drag = 0;                           /* touch-drag on the volume slider (applies live) */
     int resume_exact = 0;                       /* resume only: decode forward to the EXACT saved second */
+    int seek_user = 0;                          /* the pending seek is the viewer's (watching together: the party's too) */
     g_submenu = 0; g_sub_sel = 0;               /* subtitle menu starts closed */
     g_kit_fmt_row = g_live_fmt >= 0;            /* live stream: VIDEO gets the Format row */
     if (g_kit_fmt_row) { g_kit_fmt = g_live_fmt; g_kit_fmt_changed = 0; }
@@ -5778,6 +5784,13 @@ static MoflexResult moflex_play_ring(const char *path) {
     g_ring_wake = threaded ? &s.wake : NULL;
     #define WORKER_LOCK()   do { g_wl_req = 1; if (threaded) LightLock_Lock(&s.lock); LightLock_Lock(&g_rdlk); g_wl_req = 0; r3_retire(&s); } while (0)   /* pause the worker + reader for a seek (and finish the in-flight conversion) */
     #define WORKER_UNLOCK() do { LightLock_Unlock(&g_rdlk); if (threaded) { LightLock_Unlock(&s.lock); LightEvent_Signal(&s.wake); } } while (0)
+    /* play or pause as the party says (the same bookkeeping as A) */
+    #define RING_SET_PLAY(p) do { if ((p) != playing) { \
+            playing = (p); if (have_audio) ndspChnSetPaused(0, !playing); \
+            if (!playing) pause_wall = osGetTime(); \
+            else { r3_last = 0; if (r3_wallset) r3_wall0 += osGetTime() - pause_wall; } \
+            s.paused = !playing; if (playing) LightEvent_Signal(&s.wake); \
+            save_pend = !playing; save_delay = 30; } } while (0)
 
     /* paint a clean loading screen NOW: the ring build + pre-roll take a few seconds on Old 3DS, and
      * without this the freshly gfxInitDefault'd framebuffers show garbage (the "corrupt bottom, looks
@@ -5932,12 +5945,13 @@ static MoflexResult moflex_play_ring(const char *path) {
         if (g_lab_deadline && osGetTime() > g_lab_deadline) { result = MOFLEX_QUIT_BACK; break; }
 #endif
         if (kd & KEY_A) {
-            if (s.done && (s.wr - rd) == 0 && g_yq_n == 0) { seek_to_us = 0; want_seek = 1; }   /* at the end: replay */
+            if (s.done && (s.wr - rd) == 0 && g_yq_n == 0) { seek_to_us = 0; want_seek = 1; seek_user = 1; }   /* at the end: replay */
             else { playing = !playing; if (have_audio) ndspChnSetPaused(0, !playing);
                    if (!playing) pause_wall = osGetTime();
                    else { r3_last = 0; if (r3_wallset) r3_wall0 += osGetTime() - pause_wall; }
                    s.paused = !playing; if (playing) LightEvent_Signal(&s.wake);
-                   save_pend = !playing; save_delay = 30; }
+                   save_pend = !playing; save_delay = 30;
+                   if (g_party_local && !want_seek) g_party_local(playing, cur_us); }
         }
         {   /* volume: a press steps 25%, holding keeps stepping (d-pad repeat timing, a bit gentler) */
             static int vhold = 0;
@@ -5968,6 +5982,7 @@ static MoflexResult moflex_play_ring(const char *path) {
                 if (!playing) pause_wall = osGetTime();
                 else { r3_last = 0; if (r3_wallset) r3_wall0 += osGetTime() - pause_wall; }
                 s.paused = !playing; if (playing) LightEvent_Signal(&s.wake); save_pend = !playing; save_delay = 30;
+                if (g_party_local && !want_seek) g_party_local(playing, cur_us);
             } else if (py >= PLAY_CY - 20 && py <= PLAY_CY + 20 && px >= RW_CX - 18 && px <= RW_CX + 18) {
                 tseek = -1; tseek_hold = 1;   /* held: steps like the d-pad, seeks on release */
             } else if (py >= PLAY_CY - 20 && py <= PLAY_CY + 20 && px >= FF_CX - 18 && px <= FF_CX + 18) {
@@ -6002,7 +6017,7 @@ static MoflexResult moflex_play_ring(const char *path) {
             int64_t st = seek_hold(&sr, sdir, (kd & (KEY_RIGHT | KEY_LEFT)) || tseek_hold);
             tseek_hold = 0;
             if (st) {
-                seek_to_us = (want_seek ? seek_to_us : cur_us) + st; want_seek = 1; dirty = 1;
+                seek_to_us = (want_seek ? seek_to_us : cur_us) + st; want_seek = 1; seek_user = 1; dirty = 1;
                 /* stop at the ends while held: past them the target ran on, and letting go (or turning
                  * back) had to unwind all of it */
                 if (seek_to_us < 0) seek_to_us = 0;
@@ -6019,7 +6034,7 @@ static MoflexResult moflex_play_ring(const char *path) {
                 scrub_us = (int64_t)((double)(px - BAR_X) / BAR_W * (dur_us > 0 ? dur_us : 0));
                 dirty = 1;
             } else {   /* released -> seek to where they let go and resume playing there */
-                seek_to_us = scrub_us; want_seek = 1; scrubbing = 0;
+                seek_to_us = scrub_us; want_seek = 1; seek_user = 1; scrubbing = 0;
             }
         }
 
@@ -6078,6 +6093,21 @@ static MoflexResult moflex_play_ring(const char *path) {
                 WORKER_UNLOCK();
                 if (!r3_aok) have_audio = 0;          /* re-alloc failed: fall back to the wall clock */
                 seek_to_us = cur_us; want_seek = 1;
+            }
+        }
+        /* watching together: what the party wants -- someone else played, paused or seeked, or this
+         * 3DS fell behind (a stall): to where the party is. Loading (starting, landing a seek, the
+         * buffer dry for a moment) makes the others wait. */
+        if (g_party_tick && !g_live_mode && !scrubbing && !tseek && !(kh & (KEY_LEFT | KEY_RIGHT))) {
+            long long ps = 0; int pp = 0;
+            int starving = st_starve_t0 && svcGetSystemTick() - st_starve_t0 > (u64)SYSCLOCK_ARM11 * 7 / 10;
+            int loading = (have_audio && playing && !gated) || landing || want_seek || starving;
+            int pf = g_party_tick(want_seek ? seek_to_us : cur_us, playing, loading, &ps, &pp);
+            if (pf & MOFLEX_PARTY_SEEK) {
+                RING_SET_PLAY(pp);                 /* the seek below lands paused or playing to match */
+                seek_to_us = ps; want_seek = 1; seek_user = 0; resume_exact = 1; dirty = 1;
+            } else if (pf & MOFLEX_PARTY_PLAY) {
+                if (!(pp && s.done && (s.wr - rd) == 0 && g_yq_n == 0)) { RING_SET_PLAY(pp); dirty = 1; }
             }
         }
         if (g_live_mode && want_seek) want_seek = 0;   /* a live picture has nowhere else to go */
@@ -6161,6 +6191,8 @@ static MoflexResult moflex_play_ring(const char *path) {
             g_lab_land0 = osGetTime();
 #endif
             s.land_exact = (T > cur_us ? T - cur_us : cur_us - T) <= SEEK_TAP_US + 100000;   /* one tap: exact */
+            if (seek_user && g_party_local) g_party_local(playing, T);   /* the party goes there too */
+            seek_user = 0;
             __sync_synchronize(); s.land_seq++;
             pv_disp = T; cur_us = T;             /* the knob stays where it was let go */
             LightEvent_Signal(&s.wake);
@@ -6172,6 +6204,8 @@ static MoflexResult moflex_play_ring(const char *path) {
             s.pv_mode = 0; pv_hold = 0;    /* stills over: the seek below lands and playback resumes */
             g_seek_busy = 1; g_seek_cut = 0;     /* a slow source may drop this seek if the viewer moves on */
             if (dur_us > 0) { if (seek_to_us < 0) seek_to_us = 0; if (seek_to_us > dur_us) seek_to_us = dur_us; }
+            if (seek_user && g_party_local) g_party_local(!stay_paused, seek_to_us);   /* the party goes there too */
+            seek_user = 0;
             /* Land on the last KEYFRAME at/before the target. P-frames don't decode after a flush
              * (references freed), so the old forward hunt started 3-20s LATE on sparse-keyframe
              * encodes (reported: resume at 48:03 actually started ~48:20). Nintendo files land on
