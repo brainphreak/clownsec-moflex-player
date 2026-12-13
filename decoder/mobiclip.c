@@ -698,8 +698,23 @@ static inline void idct_job(ReconSet *rs, const ReconJob *j) {
 /* the RECONSTRUCT half of add_coefficients: IDCT the coefficient block (mat) and add it to dst,
  * saturating. Extracted verbatim from add_coefficients_impl so inline + replay are bit-identical. */
 #define MOBI_SIMD_IDCT 0x04000000   /* packed 2-row IDCT (experiment) */
+#ifdef MOBI_STATS   /* host analysis: which shapes of coefficient block reach the transform */
+#include <stdio.h>
+static long g_tst[2][5];   /* [4x4, 8x8][dc-only, top row only, left column only, both (impossible), other] */
+__attribute__((destructor)) static void mobi_tstats_dump(void) {
+    for (int z = 0; z < 2; z++) {
+        long t = 0; for (int k = 0; k < 5; k++) t += g_tst[z][k];
+        if (t) fprintf(stderr, "%dx%d blocks %ld: dc-only %.1f%%  top-row-only %.1f%%  left-col-only %.1f%%  other %.1f%%\n",
+                       z ? 8 : 4, z ? 8 : 4, t, 100.0 * g_tst[z][0] / t, 100.0 * g_tst[z][1] / t, 100.0 * g_tst[z][2] / t, 100.0 * g_tst[z][4] / t);
+    }
+}
+#endif
 static void idct_writeback(dctcoef *mat, uint8_t *dst, int linesize, int size, int ac, unsigned rowmask)
 {
+#ifdef MOBI_STATS
+    {   int z = size == 8, k = ac == 0 ? 0 : (rowmask & 0xFF) == 1 ? 1 : (rowmask >> 8) == 1 ? 2 : 4;
+        g_tst[z][k]++; }
+#endif
 #define MOBI_FUSED_IDCT   0x08000000   /* fused column pass, PACKED residual write (simd_add_clip4) */
 #define MOBI_FUSED_SCALAR 0x02000000   /* same fusion but SCALAR per-pixel add+clip, packed byte store (official shape) */
     if (mobi_opt & MOBI_FUSED_SCALAR) {
@@ -728,6 +743,7 @@ static void idct_writeback(dctcoef *mat, uint8_t *dst, int linesize, int size, i
         return;
     }
     if (mobi_opt & MOBI_FUSED_IDCT) {
+#ifdef MOBI_NO_SPARSE_IDCT
         if ((mobi_opt & 4) && ac == 0) {          /* DC-only shortcut (same as scalar path) */
             dctcoef t[8] = { 0 }; t[0] = mat[0]; idct(t, size);
             dctcoef u[8] = { 0 }; u[0] = t[0];    idct(u, size);
@@ -735,6 +751,31 @@ static void idct_writeback(dctcoef *mat, uint8_t *dst, int linesize, int size, i
             for (int y = 0; y < size; y++) { for (int x = 0; x < size; x++) dst[x] = av_clip_uint8(dst[x] + d); dst += linesize; }
             return;
         }
+#endif
+#ifndef MOBI_NO_SPARSE_IDCT
+        /* Pass 2 below writes output row y from the transform of COLUMN y. Only the TOP ROW has
+         * coefficients: after the row pass column y is [r[y], 0, ..., 0], whose inverse is r[y] all the
+         * way -- output row y is the constant r[y]. Only the LEFT COLUMN: each row transforms to a
+         * constant, so every column is the same vector and every output row is its transform c. Same
+         * arithmetic as the full transform, bit-exact. (29% of residual blocks.) */
+        if ((rowmask & 0xFF) == 1) {            /* top row only (DC-only included): output row y is the constant r[y] */
+            idct(mat, size);
+            for (int y = 0; y < size; y++, dst += linesize) {
+                int d = mat[y] >> 6;
+                for (int x = 0; x < size; x += 4) st4(dst + x, simd_add_clip4(ld4(dst + x), d, d, d, d));
+            }
+            return;
+        }
+        if ((rowmask >> 8) == 1) {              /* left column only: every output row is the same row c */
+            dctcoef c[8];
+            for (int k = 0; k < size; k++) c[k] = mat[k * size];
+            idct(c, size);
+            for (int k = 0; k < size; k++) c[k] >>= 6;
+            for (int y = 0; y < size; y++, dst += linesize)
+                for (int x = 0; x < size; x += 4) st4(dst + x, simd_add_clip4(ld4(dst + x), c[x], c[x + 1], c[x + 2], c[x + 3]));
+            return;
+        }
+#endif
         /* pass 1: rows (honor the rowmask zero-row skip, like the scalar path). */
         if (mobi_opt & 2) { for (int y = 0; y < size; y++) if (rowmask & (1u << y)) idct(&mat[y * size], size); }
         else                for (int y = 0; y < size; y++) idct(&mat[y * size], size);
@@ -816,7 +857,7 @@ static int add_coefficients_impl(AVCodecContext *avctx, AVFrame *frame,
     const uint8_t *ztab = size == 8 ? ff_zigzag_direct : zigzag4x4_tab;
     const int *qtab = s->qtab[size == 8];
     uint8_t *dst = frame->data[plane] + by * frame->linesize[plane] + bx;
-    unsigned rowmask = 1;   /* row 0 is always live (mat[0] += 32 below) */
+    unsigned rowmask = 0x101;   /* bits 0-7 rows, 8-15 columns with a coefficient; row/col 0 always live (mat[0] += 32 below) */
     int ac = 0;             /* number of AC (non-DC) coefficients */
     if ((mobi_opt & 32) && !g_clamp_ready) clamp_init();
     uint64_t _te = PROF_NOW();
@@ -858,7 +899,7 @@ static int add_coefficients_impl(AVCodecContext *avctx, AVFrame *frame,
             if (pos >= n2) { gb->index = idx; return AVERROR_INVALIDDATA; }
             int zp = ztab[pos];
             mat[zp] = qtab[pos] * (unsigned)level;
-            rowmask |= 1u << (zp >> (size == 8 ? 3 : 2));   /* size is 4 or 8: shift, not a software divide */
+            rowmask |= (1u << (zp >> (size == 8 ? 3 : 2))) | (0x100u << (zp & (size - 1)));   /* size is 4 or 8: shift, not a software divide */
             ac += (zp != 0);
             if (last) break;
         }
@@ -894,7 +935,7 @@ static int add_coefficients_impl(AVCodecContext *avctx, AVFrame *frame,
         qval = qtab[pos];
         int zp = ztab[pos];
         mat[zp] = qval * (unsigned)level;
-        rowmask |= 1u << (zp >> (size == 8 ? 3 : 2));   /* size is 4 or 8: shift, not a software divide */
+        rowmask |= (1u << (zp >> (size == 8 ? 3 : 2))) | (0x100u << (zp & (size - 1)));
         if (zp) ac++;                         /* count AC (non-DC) coefficients */
 
         if (last)

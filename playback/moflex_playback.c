@@ -2563,12 +2563,22 @@ int g_lab_noq, g_lab_noflush, g_lab_yqcap, g_lab_y2rsvc;
 #define LT0
 #define LT(v)
 #endif
+#ifdef LAB_AUTOPLAY
+/* Old 3DS (no L2): the whole 16 KB L1 data cache in ONE kernel call instead of walking the ~216 KB
+ * frame line by line (~6,900 ops per eye). Luma's own svcFlushEntireDataCache (0x92). (svcBackdoor
+ * with our own function crashed: the kernel may not execute the app's pages -- prefetch abort.) */
+static inline void lab_flush_entire_dcache(void) {
+    __asm__ volatile("svc 0x92" ::: "r0", "r1", "r2", "r3", "r12", "lr", "memory");
+}
+#endif
 static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
     LT0
     if (g_pq_dirty) { g_pq_dirty = 0; pq_apply(); }   /* between conversions: never mid-transfer */
     int cw = W / 2, ch = H / 2, bpp = g_y2r_bpp;
 #ifdef LAB_AUTOPLAY
-    if (g_lab_y2rsvc) {   /* A/B: the cache syscall directly, no round trip through the GSP service */
+    if (g_lab_y2rsvc == 2) {   /* A/B: the whole (16 KB) data cache in one op -- Old 3DS only (no L2) */
+        lab_flush_entire_dcache();
+    } else if (g_lab_y2rsvc) {   /* A/B: the cache syscall directly, no round trip through the GSP service */
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[0], (u32)W * H);
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[1], (u32)cw * ch);
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[2], (u32)cw * ch);
