@@ -1292,6 +1292,9 @@ static int g_desc_scroll = 0, g_desc_over = 0, g_desc_total = 0;
  * where the text actually starts; the scroll handlers use it for the last scroll position. */
 static int g_desc_lines = DESC_LINES;
 #define DESC_HINT_Y 228                 /* the "more... ZL/ZR" hint row */
+/* a highlighted line under the details for the NEXT draw_info_top (one-shot): Big Top's
+ * "Y: watch together" on a film or episode */
+static const char *g_info_tip = NULL;
 static void draw_info_top(const CatEntry *e, const u16 *poster) {
     ui_begin(GFX_TOP);
     ui_clear(UI_BG);
@@ -1326,6 +1329,8 @@ static void draw_info_top(const CatEntry *e, const u16 *poster) {
                 is3d ? "3D  (stereoscopic)" : "2D"); ty += 14;
     }
     if (e->fmt[0]) { ui_text(tx, ty, 1, UI_DIM, e->fmt); ty += 14; }   /* Big Top: MOFLEX / MP4 - encoded live */
+    if (g_info_tip) { ui_text(tx, ty, 1, UI_NEONP, g_info_tip); ty += 14; }   /* one-shot, set by the caller */
+    g_info_tip = NULL;
     {   /* embedded tracks: cached at scan (local) or from the catalog fields */
         char line[96];
         if (e->audio_langs[0]) { snprintf(line, sizeof line, "Audio: %s", e->audio_langs); ui_text_wrap(tx, &ty, 1, UI_NEONC, line, 30, 2); }
@@ -7614,6 +7619,8 @@ static void bt_draw_top(int i) {
         if (!e->stream) snprintf(m.fmt, sizeof m.fmt, "%s", e->fmt);
         else snprintf(m.fmt, sizeof m.fmt, "%s - %s", e->fmt, isnew ? "H.264 stream" : "encoded live");
     }
+    if (e->party[0]) g_info_tip = "A: join them (watching together)";
+    else if (!strcmp(e->type, "movie") || !strcmp(e->type, "episode")) g_info_tip = "Y: watch together with others";
     static u16 art[POSTER_W * POSTER_H];
     int have = 0;
     if (e->poster) {
