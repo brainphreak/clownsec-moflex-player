@@ -2556,7 +2556,7 @@ static void g_y2r_exit(void) {
 /* lab timers (ticks): Y2R start (input flush + setup), wait for the hardware, texture flush after;
  * queue conversion total; experiment switches read from sdmc:/lab/params.txt by main.c */
 volatile u64 g_lt_ystart, g_lt_ywait, g_lt_yflush, g_lt_conv, g_lt_n;
-int g_lab_noq, g_lab_noflush;
+int g_lab_noq, g_lab_noflush, g_lab_yqcap, g_lab_y2rsvc;
 #define LT0 u64 _lt0 = svcGetSystemTick();
 #define LT(v) v += svcGetSystemTick() - _lt0;
 #else
@@ -2567,9 +2567,18 @@ static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
     LT0
     if (g_pq_dirty) { g_pq_dirty = 0; pq_apply(); }   /* between conversions: never mid-transfer */
     int cw = W / 2, ch = H / 2, bpp = g_y2r_bpp;
+#ifdef LAB_AUTOPLAY
+    if (g_lab_y2rsvc) {   /* A/B: the cache syscall directly, no round trip through the GSP service */
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[0], (u32)W * H);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[1], (u32)cw * ch);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[2], (u32)cw * ch);
+    } else
+#endif
+    {
     GSPGPU_FlushDataCache(o->data[0], (u32)W * H);
     GSPGPU_FlushDataCache(o->data[1], (u32)cw * ch);
     GSPGPU_FlushDataCache(o->data[2], (u32)cw * ch);
+    }
     Y2RU_SetSendingY(o->data[0], (u32)W * H, (s16)W, 0);
     Y2RU_SetSendingU(o->data[1], (u32)cw * ch, (s16)cw, 0);
     Y2RU_SetSendingV(o->data[2], (u32)cw * ch, (s16)cw, 0);
@@ -5466,6 +5475,10 @@ static MoflexResult moflex_play_ring(const char *path) {
 #endif
         if (!isn && strncmp(path, "bigtop:", 7)) {   /* Old 3DS: a frame queue in free heap, as deep as fits with room to spare */
             int fpp = is3d ? 2 : 1, cap = is3d ? 24 : 48;
+#ifdef LAB_AUTOPLAY
+            if (g_lab_yqcap >= 8) cap = g_lab_yqcap;   /* lab: try a deeper queue (the pool caps 3D at 58) */
+            if (6 + fpp * (cap + 2) > 128) cap = (128 - 6) / fpp - 2;
+#endif
             size_t fb = (size_t)W * H * 3 / 2 + 3 * 1024;
             /* a Big Top stream also needs heap for curl's requests: with 6 MB spare, curl failed with
              * CURLE_OUT_OF_MEMORY (bigtop_log) and playback starved -- streams keep 12 MB */
