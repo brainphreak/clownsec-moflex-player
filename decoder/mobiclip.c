@@ -467,8 +467,14 @@ static const VLCElem *mv_vlc[2][16];
  * the decoder's hottest stall. Every code is <= 12 bits (max_depth 1), so len fits in 4 bits. */
 static uint16_t rl_ctab[2][1 << MOBI_RL_VLC_BITS];
 
+/* Per coefficient position (scan order): its raster index in the low byte, and the row/column bits it
+ * sets in rowmask (bits 0-7 row, 8-15 column) above it -- one load instead of a zig-zag lookup plus two
+ * variable shifts per coefficient. */
+static uint32_t pos_info8[64], pos_info4[16];
 static av_cold void mobiclip_init_static(void)
 {
+    for (int p = 0; p < 64; p++) { int z = ff_zigzag_direct[p]; pos_info8[p] = z | (((1u << (z >> 3)) | (0x100u << (z & 7))) << 8); }
+    for (int p = 0; p < 16; p++) { int z = zigzag4x4_tab[p];    pos_info4[p] = z | (((1u << (z >> 2)) | (0x100u << (z & 3))) << 8); }
     static VLCElem vlc_buf[(2 << MOBI_RL_VLC_BITS) + (2 * 16 << MOBI_MV_VLC_BITS)];
     VLCInitState state =VLC_INIT_STATE(vlc_buf);
 
@@ -564,7 +570,7 @@ static void inverse4(unsigned *rs)
     rs[3] = a - c;
 }
 
-static void idct(dctcoef *arr, int size)
+static inline __attribute__((always_inline)) void idct_k(dctcoef *arr, const int size)
 {
     int e, f, g, h;
     unsigned x3, x2, x1, x0;
@@ -602,6 +608,26 @@ static void idct(dctcoef *arr, int size)
     arr[6] = tmp[1] - x1;
     arr[7] = tmp[0] - x0;
 }
+
+static void idct(dctcoef *arr, int size) { idct_k(arr, size); }
+
+/* The fused transform for one constant block size, fully inlined: the column vector lives in registers
+ * instead of a stack array round-tripped through an out-of-line idct() call per row and column. Same
+ * operations and int16 truncation points as the generic path, so bit-exact. */
+static inline __attribute__((always_inline)) void fused_k(dctcoef *mat, uint8_t *dst, int linesize,
+                                                          unsigned rowmask, const int size)
+{
+    for (int y = 0; y < size; y++) if (rowmask & (1u << y)) idct_k(&mat[y * size], size);
+    for (int y = 0; y < size; y++, dst += linesize) {
+        dctcoef col[8];
+        for (int k = 0; k < size; k++) col[k] = mat[k * size + y];
+        idct_k(col, size);
+        for (int x = 0; x < size; x += 4)
+            st4(dst + x, simd_add_clip4(ld4(dst + x), col[x] >> 6, col[x+1] >> 6, col[x+2] >> 6, col[x+3] >> 6));
+    }
+}
+static void fused8(dctcoef *mat, uint8_t *dst, int ls, unsigned rowmask) { fused_k(mat, dst, ls, rowmask, 8); }
+static void fused4(dctcoef *mat, uint8_t *dst, int ls, unsigned rowmask) { fused_k(mat, dst, ls, rowmask, 4); }
 
 /* ---- PACKED 2-row IDCT (opt MOBI_SIMD_IDCT): each u32 lane = one row; process two rows at once
  * with sadd16/ssub16/shadd16. Bit-exact with idct() as long as intermediates fit int16 (real content
@@ -776,6 +802,12 @@ static void idct_writeback(dctcoef *mat, uint8_t *dst, int linesize, int size, i
             return;
         }
 #endif
+#ifndef MOBI_NO_FUSED_K
+        if (mobi_opt & 2) {
+            if (size == 8) fused8(mat, dst, linesize, rowmask); else fused4(mat, dst, linesize, rowmask);
+            return;
+        }
+#endif
         /* pass 1: rows (honor the rowmask zero-row skip, like the scalar path). */
         if (mobi_opt & 2) { for (int y = 0; y < size; y++) if (rowmask & (1u << y)) idct(&mat[y * size], size); }
         else                for (int y = 0; y < size; y++) idct(&mat[y * size], size);
@@ -847,12 +879,71 @@ static void idct_writeback(dctcoef *mat, uint8_t *dst, int linesize, int size, i
     }
 }
 
+#ifndef MOBI_NO_COEF_K
+/* The fast coefficient loop below (opt 0x200000) compiled once per block size: n2, the position table
+ * and the mask shifts become constants, which frees the registers the generic loop spilled to the
+ * stack. Same bit reads, same results. */
+static inline __attribute__((always_inline)) int coef_k(MobiClipContext *s, dctcoef *mat, const int size,
+                                                        unsigned *rowmask_out, int *ac_out)
+{
+    GetBitContext *gb = &s->gb;
+    const int n2 = size * size;
+    const uint32_t *pinf = size == 8 ? pos_info8 : pos_info4;
+    const int *qtab = s->qtab[size == 8];
+    const uint16_t *tab = rl_ctab[s->dct_tab_idx];
+    const uint8_t *buf = gb->buffer;
+    unsigned idx = gb->index, rowmask = 0x101;
+    const unsigned end = gb->size_in_bits;
+    int ac = 0;
+    memset(mat, 0, n2 * sizeof(dctcoef));   /* constant size: inlined stores, no library call */
+    for (int pos = 0; idx < end; pos++) {
+        uint32_t c = AV_RB32(buf + (idx >> 3)) << (idx & 7);
+        const unsigned e = tab[c >> (32 - MOBI_RL_VLC_BITS)];
+        int n = e & 0xFFF, len = e >> 12;
+        int last = n >> 11, run = (n >> 5) & 0x3F, level = n & 0x1F;
+        if (level) {
+            if ((c << len) & 0x80000000u) level = -level;
+            idx += len + 1;
+        } else {
+            gb->index = idx + len;
+            if (!get_bits1(gb)) {
+                read_run_encoding(gb, s->dct_tab_idx, &last, &run, &level);
+                level += run_residue[s->dct_tab_idx][(last ? 64 : 0) + run];
+                if (get_bits1(gb)) level = -level;
+            } else if (!get_bits1(gb)) {
+                read_run_encoding(gb, s->dct_tab_idx, &last, &run, &level);
+                run += run_residue[s->dct_tab_idx][128 + (last ? 64 : 0) + level];
+                if (get_bits1(gb)) level = -level;
+            } else {
+                last  = get_bits1(gb);
+                run   = get_bits(gb, 6);
+                level = get_sbits(gb, 12);
+            }
+            idx = gb->index;
+        }
+        pos += run;
+        if (pos >= n2) { gb->index = idx; return AVERROR_INVALIDDATA; }
+        const uint32_t pi = pinf[pos];
+        const int zp = pi & 0xFF;
+        mat[zp] = qtab[pos] * (unsigned)level;
+        rowmask |= pi >> 8;
+        ac += (zp != 0);
+        if (last) break;
+    }
+    gb->index = idx;
+    *rowmask_out = rowmask; *ac_out = ac;
+    return 0;
+}
+#endif
 static int add_coefficients_impl(AVCodecContext *avctx, AVFrame *frame,
                             int bx, int by, int size, int plane)
 {
     MobiClipContext *s = avctx->priv_data;
     GetBitContext *gb = &s->gb;
     dctcoef mat[64];
+#ifndef MOBI_NO_COEF_K
+    if (!(mobi_opt & 0x200000))   /* the specialised loop clears its own block */
+#endif
     memset(mat, 0, (size_t)size * size * sizeof(dctcoef));   /* a 4x4 block only uses 16 entries */
     const uint8_t *ztab = size == 8 ? ff_zigzag_direct : zigzag4x4_tab;
     const int *qtab = s->qtab[size == 8];
@@ -862,6 +953,12 @@ static int add_coefficients_impl(AVCodecContext *avctx, AVFrame *frame,
     if ((mobi_opt & 32) && !g_clamp_ready) clamp_init();
     uint64_t _te = PROF_NOW();
 
+#ifndef MOBI_NO_COEF_K
+    if (mobi_opt & 0x200000) {
+        int ret = size == 8 ? coef_k(s, mat, 8, &rowmask, &ac) : coef_k(s, mat, 4, &rowmask, &ac);
+        if (ret < 0) return ret;
+    } else
+#endif
     if (mobi_opt & 0x200000) {
         /* Fast coefficient loop, structured like the official decoder: one 32-bit window per coefficient,
          * one 12-bit table lookup for run/level/last, and the sign bit read from the same window (no
