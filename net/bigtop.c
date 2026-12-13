@@ -169,6 +169,13 @@ long bt_call(const BtCfg *c, const char *method, const char *path, const char *b
     curl_easy_setopt(e, CURLOPT_TIMEOUT, 6L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_mem);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &m);
+    if (threadGetCurrent() == NULL) {        /* a screen waits on it: B cancels (as bt_req) */
+        g_bt_cut = 0;
+        if (g_bt_abort) {
+            curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, bt_xfer);
+        }
+    }
     CURLcode rc = curl_easy_perform(e);
     long code = 0; curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(hl); curl_easy_cleanup(e);

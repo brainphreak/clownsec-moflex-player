@@ -7339,7 +7339,7 @@ static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char
     if (s_party[0]) {                                     /* watching together: where the others are */
         msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
         btp_lead_hint(6000);                              /* a first guess: a New 3DS's H.264 stream starts in seconds */
-        if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return MOFLEX_QUIT_BACK; }
+        if (!btp_join(c, s_party)) { if (!bt_cancelled()) msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return MOFLEX_QUIT_BACK; }
     } else if (!it->live && pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
         long t = (long)(pos_ms / 1000);
         char m[80]; snprintf(m, sizeof m, "Resume from %ld:%02ld:%02ld?", t / 3600, (t / 60) % 60, t % 60);
@@ -7471,7 +7471,7 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
         msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
         /* a first guess at how long this 3DS takes to start: an Old 3DS's live encode takes a while */
         btp_lead_hint(live ? 25000 : 4000);
-        if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return 0; }
+        if (!btp_join(c, s_party)) { if (!bt_cancelled()) msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return 0; }
         party = 1; pos_ms = btp_target_ms();             /* ahead of the party: it waits there for them */
     }
     if (live) {

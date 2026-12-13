@@ -6,13 +6,15 @@
 #include <string.h>
 
 /* The party's clock as last read: posMs at local time at_ms (osGetTime), half the trip added. */
+/* One party session: the helper thread owns it and frees it on its way out -- leaving never waits for
+ * the network (a request in flight, or the goodbye: Big Top slow or gone held B for up to 12 s). */
+typedef struct { BtCfg c; char code[8]; volatile int quit; } Sess;
+
 static struct {
     LightLock lk;
+    Sess *sess;                 /* the current session (NULL: none); an old one's late answers are dropped */
     int lk_init;
-    volatile int on, quit;
-    Thread th;
-    BtCfg c;
-    char code[8];
+    volatile int on;
     int known;                  /* an answer came */
     int ended;                  /* Big Top says it has ended (404) */
     int playing, held;
@@ -65,40 +67,50 @@ static long long pos_now(void) {
     return p;
 }
 
-static void call(const char *method, const char *body) {
+/* a request for session x; the answer counts only while x is still the current session.
+ * Returns the HTTP status (-1: no answer). */
+static long call(Sess *x, const char *method, const char *body) {
     char path[96], *out = NULL;
-    snprintf(path, sizeof path, "/app/api/party/%s?client=%s", P.code, P.c.client);
+    snprintf(path, sizeof path, "/app/api/party/%s?client=%s", x->code, x->c.client);
     u64 t0 = osGetTime();
-    long code = bt_call(&P.c, method, path, body, &out);
+    long code = bt_call(&x->c, method, path, body, &out);
     u64 t1 = osGetTime();
     lock();
-    if (code == 404) P.ended = 1;
-    else if (code == 200 && out && strcmp(method, "DELETE")) take(out, t0, t1);
+    if (P.sess == x) {
+        if (code == 404) P.ended = 1;
+        else if (code == 200 && out && strcmp(method, "DELETE")) take(out, t0, t1);
+    }
     unlock();
     free(out);
+    return code;
 }
 
 static void thread(void *a) {
-    (void)a;
+    Sess *x = (Sess *)a;
     u64 next = 0;
-    while (!P.quit) {
+    while (!x->quit) {
         char body[160]; body[0] = 0;
         lock();
         if (P.send_local) {
             snprintf(body, sizeof body, "{\"client\":\"%s\",\"playing\":%s,\"posMs\":%lld}",
-                     P.c.client, P.l_playing ? "true" : "false", P.l_pos_ms);
+                     x->c.client, P.l_playing ? "true" : "false", P.l_pos_ms);
             P.send_local = 0;
         } else if (P.send_wait) {
-            snprintf(body, sizeof body, "{\"client\":\"%s\",\"waiting\":%s}", P.c.client, P.wait_now ? "true" : "false");
+            snprintf(body, sizeof body, "{\"client\":\"%s\",\"waiting\":%s}", x->c.client, P.wait_now ? "true" : "false");
             P.wait_sent = P.wait_now; P.send_wait = 0;
         }
         int ended = P.ended;
         unlock();
-        if (ended) break;
-        if (body[0]) call("POST", body);
-        else if (osGetTime() >= next) { call("GET", NULL); next = osGetTime() + 1000; }
+        if (ended || x->quit) break;
+        if (body[0]) call(x, "POST", body);
+        else if (osGetTime() >= next) {
+            long rc = call(x, "GET", NULL);
+            next = osGetTime() + (rc < 0 ? 3000 : 1000);  /* Big Top not answering: don't crowd the network */
+        }
         else svcSleepThread(50 * 1000000LL);
     }
+    if (x->quit) call(x, "DELETE", NULL);    /* goodbye, from here: nobody waits for it */
+    free(x);
 }
 
 /* start a party for this video, paused at pos_ms (this 3DS plays it once its stream is up). Big Top
@@ -138,30 +150,36 @@ int btp_start(const BtCfg *c, const char *item_id, const char *name, const char 
 
 int btp_join(const BtCfg *c, const char *code) {
     btp_leave();
+    Sess *x = (Sess *)calloc(1, sizeof *x);
+    if (!x) return 0;
+    x->c = *c; snprintf(x->code, sizeof x->code, "%s", code);
     lock();
-    memset(&P.c, 0, sizeof P.c);
-    P.c = *c; snprintf(P.code, sizeof P.code, "%s", code);
+    P.sess = x;
     P.known = P.ended = P.send_local = P.send_wait = P.wait_now = P.wait_sent = 0;
-    P.quiet_until = 0; P.quit = 0; P.measure = 1; P.bias_ms = 0;   /* the start is a seek too */
+    P.quiet_until = 0; P.measure = 1; P.bias_ms = 0;   /* the start is a seek too */
     /* the start is a catch-up: this 3DS opens its stream ahead of the party and waits there for it */
     P.catchup = 1; P.catch_t0 = osGetTime(); P.wait_ahead = 0;
     if (P.lead_ms <= 0) P.lead_ms = 5000;
     unlock();
-    call("GET", NULL);                       /* joined, and where it is */
-    if (!P.known || P.ended) return 0;
-    P.th = threadCreate(thread, NULL, 24 * 1024, 0x3F, -2, false);
-    if (!P.th) return 0;
+    call(x, "GET", NULL);                    /* joined, and where it is (B cancels) */
+    lock(); int ok = P.known && !P.ended; unlock();
+    if (!ok || !threadCreate(thread, x, 24 * 1024, 0x3F, -2, true)) {
+        lock(); P.sess = NULL; unlock();
+        free(x);
+        return 0;
+    }
     P.on = 1;
     return 1;
 }
 
 void btp_leave(void) {
     if (!P.on) return;                       /* (btp_join calls this first: a fresh btp_start's flag stays) */
+    lock();
     P.play_on_load = 0;
-    P.quit = 1;
-    threadJoin(P.th, U64_MAX); threadFree(P.th); P.th = NULL;
+    if (P.sess) P.sess->quit = 1;            /* its thread says goodbye and frees it */
+    P.sess = NULL;
     P.on = 0;
-    call("DELETE", NULL);
+    unlock();
 }
 
 int btp_active(void) { return P.on; }
