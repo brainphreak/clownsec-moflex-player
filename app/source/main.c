@@ -1808,6 +1808,8 @@ static const signed char *s_pick_status = NULL;         /* optional per-item bad
  * screen, so a list used to leave whatever was already up there -- which is why every episode of
  * a show showed the SHOW's info. Set this to draw the highlighted item instead. */
 static void (*s_pick_top)(int item) = NULL;
+static int s_pick_yok = 0;   /* the NEXT catalog_pick answers Y on an item with -1000 - index (one-shot):
+                              * Big Top's "watch together" */
 /* set (from any thread) when the top screen's art just arrived: the picker repaints its row */
 static volatile int s_pick_top_refresh = 0;
 static int s_pick_init = 0;   /* initial highlight ROW for the NEXT catalog_pick (one-shot):
@@ -1815,6 +1817,7 @@ static int s_pick_init = 0;   /* initial highlight ROW for the NEXT catalog_pick
 static int catalog_pick(const char *title, const char *subtitle, char items[][64], int n, int show_all, const char *extra) {
     const signed char *pst = s_pick_status; s_pick_status = NULL;   /* consumed by this call only */
     void (*ptop)(int) = s_pick_top; s_pick_top = NULL;              /* ditto */
+    int yok = s_pick_yok; s_pick_yok = 0;                           /* ditto */
     int ptop_drawn = -1, ptop_settle = 0, ptop_first = 1;
     int has_extra = (extra && extra[0]) ? 1 : 0;
     int total = n + (show_all ? 1 : 0) + has_extra;
@@ -1828,6 +1831,7 @@ static int catalog_pick(const char *title, const char *subtitle, char items[][64
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (k & KEY_B) return -1;
         if (k & KEY_X) return -4;   /* search (callers that don't search treat it as back) */
+        if ((k & KEY_Y) && yok && !has_extra && !(show_all && sel == 0)) return -1000 - (sel - (show_all ? 1 : 0));
         /* same fast navigation as the movie lists: hold to repeat, left/right = page jump */
         if (nav_repeat(k, kh, NAV_DOWN, &hfd)) { if (sel < total - 1) sel++; redraw = 1; }
         if (nav_repeat(k, kh, NAV_UP, &hfu))   { if (sel > 0) sel--; redraw = 1; }
@@ -1900,7 +1904,7 @@ static int catalog_pick(const char *title, const char *subtitle, char items[][64
                 int hh = th * VIS / total; if (hh < 12) hh = 12; int hy = ty + (th - hh) * top / maxs;
                 ui_fill_round(UI_W - 6, ty, 3, th, 1, TH_TRACK);
                 ui_fill_round(UI_W - 6, hy, 3, hh, 1, UI_NEON); }
-            ui_text(8, 226, 1, UI_DIM, "X - search");   /* left-aligned so it can't read as a row */
+            ui_text(8, 226, 1, UI_DIM, yok ? "X - search   Y - watch together" : "X - search");   /* left-aligned so it can't read as a row */
             if (s_dlw_active) {   /* live size + percent of the background download */
                 char st[48]; u32 dd = s_dlw_done, tt = s_dlw_total;
                 if (tt) snprintf(st, sizeof st, "DL %lu/%lu MB  %d%%", (unsigned long)(dd >> 20), (unsigned long)(tt >> 20), (int)((u64)dd * 100 / tt));
@@ -7334,6 +7338,7 @@ static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char
     long long start = 0;
     if (s_party[0]) {                                     /* watching together: where the others are */
         msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
+        btp_lead_hint(6000);                              /* a first guess: a New 3DS's H.264 stream starts in seconds */
         if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return MOFLEX_QUIT_BACK; }
     } else if (!it->live && pos_ms > 10000 && (dur_ms <= 0 || pos_ms < dur_ms - 30000)) {
         long t = (long)(pos_ms / 1000);
@@ -7392,7 +7397,7 @@ static MoflexResult bt_stream_play_(const BtCfg *c, const BtItem *it, const char
                     p.nsub, pick, (const char (*)[48])p.sname, bts_set_sub };
     s.live = it->live;
     if (btp_active()) {                                   /* in step: from where the party is right now */
-        s.start_us = btp_pos_ms() * 1000;
+        s.start_us = btp_target_ms() * 1000;              /* ahead of the party: it waits there for them */
         s.party_tick = bts_party_tick; s.party_local = bts_party_local;
     }
     MoflexResult r = stream_play(&s);
@@ -7464,8 +7469,10 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     int party = 0;
     if (s_party[0]) {                                     /* watching together: where the others are */
         msg_screen_nowait(title, "Joining the others...\n\nB: cancel");
+        /* a first guess at how long this 3DS takes to start: an Old 3DS's live encode takes a while */
+        btp_lead_hint(live ? 25000 : 4000);
         if (!btp_join(c, s_party)) { msg_screen("WATCHING TOGETHER", "That party has ended, or Big Top\ncouldn't be reached."); return 0; }
-        party = 1; pos_ms = btp_pos_ms();
+        party = 1; pos_ms = btp_target_ms();             /* ahead of the party: it waits there for them */
     }
     if (live) {
         int fmt = 0;                                      /* the frame's shape, the Format row's choice over it */
@@ -7524,8 +7531,8 @@ static int bt_play_(const BtCfg *c, const BtItem *it, const char *title) {
     moflex_watched_set(path, 0);      /* the engine sets it again when this playback finishes */
     moflex_live_set(it->live);
     if (party) {                                          /* in step: from where the party is right now */
-        long long now_ms = btp_pos_ms();                  /* (it has waited for this 3DS since the join) */
-        if (now_ms > 0) moflex_resume_save(path, now_ms * 1000); else moflex_resume_clear(path);
+        /* the place the stream was opened at (a live stream starts there): the party catches up */
+        if (pos_ms > 0) moflex_resume_save(path, pos_ms * 1000); else moflex_resume_clear(path);
         moflex_party_set(btp_tick, btp_local);            /* BTP_PLAY/SEEK == MOFLEX_PARTY_PLAY/SEEK */
     }
     MoflexResult r = play_movie(path);
@@ -7793,8 +7800,12 @@ static int bt_browse(void) {
         }
         s_bt_items = view; s_bt_n = view == it ? n : shown;
         s_pick_top = bt_draw_top;
+        for (int r = 0; r < shown; r++)                   /* Y: watch together, for a film or episode */
+            if (!it[map[r]].party[0] && (!strcmp(it[map[r]].type, "movie") || !strcmp(it[map[r]].type, "episode"))) { s_pick_yok = 1; break; }
         gfxSet3D(false);
         int sel = catalog_pick(ttl[depth], sub[0] ? sub : NULL, names, shown, 0, NULL);
+        int together = 0;
+        if (sel <= -1000) { sel = -1000 - sel; together = 1; }
         s_bt_items = NULL; s_bt_n = 0;
         if (view != it) free(view);
         /* no logo here: the top keeps the last info until the next list draws its own (the logo
@@ -7819,6 +7830,7 @@ static int bt_browse(void) {
         sel = map[sel]; free(map);
         presel[depth] = sel;
         BtItem pick = it[sel];
+        if (together && (pick.party[0] || (strcmp(pick.type, "movie") && strcmp(pick.type, "episode")))) continue;
         if (!strcmp(pick.type, "ytsearch")) {                      /* the YouTube library's first row */
             static char q[200];
             if (!kbd_text("Search YouTube, or type a link", q, sizeof q) || depth >= 5) continue;
@@ -7857,6 +7869,22 @@ static int bt_browse(void) {
             if (!strcmp(pick.type, "episode") && depth >= 2)       /* "Show S01E02 Title": unique per video */
                 snprintf(title, sizeof title, "%s S%02dE%02d %s", ttl[depth - 1], pick.season, pick.episode, pick.title);
             else snprintf(title, sizeof title, "%s", pick.title);
+            if (together) {                                        /* Y: start watching together */
+                msg_screen_nowait(title, "Starting a party...\n\nB: cancel");
+                const char *src = pick.is3d && pick.layout[0] ? pick.layout : "2d";
+                long long dur = pick.dur > 0 ? pick.dur : (long long)pick.runtime * 60000;
+                long long at = pick.pos > 10000 && (dur <= 0 || pick.pos < dur - 30000) ? pick.pos : 0;
+                char code[8]; int joined = 0;
+                if (!btp_start(&c, pick.id, title, src, dur, at, code, sizeof code, &joined)) {
+                    if (!bt_cancelled()) msg_screen("WATCHING TOGETHER", "Big Top couldn't start a party.\n\nIs Big Top up to date on the computer?");
+                    continue;
+                }
+                char m[300];
+                if (joined) snprintf(m, sizeof m, "Someone is watching this already:\nyou're joining party %s.", code);
+                else snprintf(m, sizeof m, "Party %s.\n\nOthers join in Big Top: on a 3DS,\nBig Top > Watching together; in a\nbrowser or headset, Watch together\nin the library.", code);
+                msg_screen("WATCHING TOGETHER", m);
+                snprintf(pick.party, sizeof pick.party, "%s", code);
+            }
             if (pick.party[0]) {                                   /* Watching together: join, in step */
                 snprintf(s_party, sizeof s_party, "%s", pick.party);
                 int done = bt_play(&c, &pick, title);
