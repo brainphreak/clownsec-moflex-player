@@ -2519,6 +2519,7 @@ static void pq_apply(void) {
     c.b_offset = pq_off(g_y2r_base.b_offset, con, lift + pq_round(k * (float)g_y2r_base.b_U));
     Y2RU_SetCoefficients(&c);
 }
+static void g_yh_start(void); static void g_yh_stop(void);
 static int g_y2r_init(int W, int H, int bpp) {
     g_y2r_up = R_SUCCEEDED(y2rInit());
     if (!g_y2r_up) return 0;               /* wedged driver: caller falls back to the classic path */
@@ -2539,6 +2540,7 @@ static int g_y2r_init(int W, int H, int bpp) {
     Y2RU_SetTransferEndInterrupt(true);
     if (g_y2r_done) { svcCloseHandle(g_y2r_done); g_y2r_done = 0; }   /* never leak a previous event handle */
     Y2RU_GetTransferEndEvent(&g_y2r_done);
+    g_yh_start();
     return 1;   /* MUST be here: falling off the end returned the last call's status (0 = success,
                  * which reads as failure) and silently dropped every 3D video to the classic path */
 }
@@ -2547,6 +2549,7 @@ static int g_y2r_init(int W, int H, int bpp) {
  * video open leaks a kernel handle until the table fills (black video, audio still plays). */
 static void g_y2r_exit(void) {
     if (!g_y2r_up) return;                    /* y2rExit after a failed init poisons the refcount */
+    g_yh_stop();                              /* the helper first: it may be mid-start */
     Y2RU_StopConversion();                    /* never leave a conversion in flight behind */
     if (g_y2r_done) { svcCloseHandle(g_y2r_done); g_y2r_done = 0; }
     y2rExit();                                /* (DriverFinalize happens inside) */
@@ -2556,7 +2559,7 @@ static void g_y2r_exit(void) {
 /* lab timers (ticks): Y2R start (input flush + setup), wait for the hardware, texture flush after;
  * queue conversion total; experiment switches read from sdmc:/lab/params.txt by main.c */
 volatile u64 g_lt_ystart, g_lt_ywait, g_lt_yflush, g_lt_conv, g_lt_n;
-int g_lab_noq, g_lab_noflush, g_lab_yqcap, g_lab_y2rsvc;
+int g_lab_noq, g_lab_noflush, g_lab_yqcap, g_lab_y2rsvc, g_lab_y2rthr = 1;   /* y2rthr=0: no Y2R helper (A/B) */
 #define LT0 u64 _lt0 = svcGetSystemTick();
 #define LT(v) v += svcGetSystemTick() - _lt0;
 #else
@@ -2571,7 +2574,7 @@ static inline void lab_flush_entire_dcache(void) {
     __asm__ volatile("svc 0x92" ::: "r0", "r1", "r2", "r3", "r12", "lr", "memory");
 }
 #endif
-static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
+static void g_y2r_start_now(uint8_t *const d[3], C3D_Tex *tex, int W, int H) {
     LT0
     if (g_pq_dirty) { g_pq_dirty = 0; pq_apply(); }   /* between conversions: never mid-transfer */
     int cw = W / 2, ch = H / 2, bpp = g_y2r_bpp;
@@ -2579,19 +2582,19 @@ static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
     if (g_lab_y2rsvc == 2) {   /* A/B: the whole (16 KB) data cache in one op -- Old 3DS only (no L2) */
         lab_flush_entire_dcache();
     } else if (g_lab_y2rsvc) {   /* A/B: the cache syscall directly, no round trip through the GSP service */
-        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[0], (u32)W * H);
-        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[1], (u32)cw * ch);
-        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)o->data[2], (u32)cw * ch);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)d[0], (u32)W * H);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)d[1], (u32)cw * ch);
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)d[2], (u32)cw * ch);
     } else
 #endif
     {
-    GSPGPU_FlushDataCache(o->data[0], (u32)W * H);
-    GSPGPU_FlushDataCache(o->data[1], (u32)cw * ch);
-    GSPGPU_FlushDataCache(o->data[2], (u32)cw * ch);
+    GSPGPU_FlushDataCache(d[0], (u32)W * H);
+    GSPGPU_FlushDataCache(d[1], (u32)cw * ch);
+    GSPGPU_FlushDataCache(d[2], (u32)cw * ch);
     }
-    Y2RU_SetSendingY(o->data[0], (u32)W * H, (s16)W, 0);
-    Y2RU_SetSendingU(o->data[1], (u32)cw * ch, (s16)cw, 0);
-    Y2RU_SetSendingV(o->data[2], (u32)cw * ch, (s16)cw, 0);
+    Y2RU_SetSendingY(d[0], (u32)W * H, (s16)W, 0);
+    Y2RU_SetSendingU(d[1], (u32)cw * ch, (s16)cw, 0);
+    Y2RU_SetSendingV(d[2], (u32)cw * ch, (s16)cw, 0);
     Y2RU_SetReceiving(tex->data, (u32)W * H * bpp, (s16)(W * bpp * 8), (s16)((GT_W - W) * bpp * 8));
     svcClearEvent(g_y2r_done); Y2RU_StartConversion();
     LT(g_lt_ystart)
@@ -2599,10 +2602,60 @@ static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
     g_lt_n++;
 #endif
 }
+
+/* Y2R helper thread: starting a conversion is three cache flushes and five requests to the Y2R system
+ * service (~1.9 ms an eye on Old 3DS), and the service runs on the syscore -- core 0 mostly WAITS.
+ * The decoding thread hands the start to this thread and goes back to decoding; g_y2r_wait first waits
+ * for the start to have been issued. Only one conversion is ever in flight (callers wait before the
+ * next start), so one pending slot is enough. */
+static Thread g_yh_th;
+static LightEvent g_yh_go, g_yh_issued;
+static volatile int g_yh_quit, g_yh_on;
+static uint8_t *g_yh_d[3]; static C3D_Tex *g_yh_tex; static int g_yh_W, g_yh_H;
+static void g_yh_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&g_yh_go);
+        if (g_yh_quit) break;
+        g_y2r_start_now(g_yh_d, g_yh_tex, g_yh_W, g_yh_H);
+        LightEvent_Signal(&g_yh_issued);
+    }
+}
+static void g_yh_stop(void) {
+    if (!g_yh_th) return;
+    LightEvent_Wait(&g_yh_issued);            /* never leave a start half-issued */
+    g_yh_quit = 1; LightEvent_Signal(&g_yh_go);
+    threadJoin(g_yh_th, U64_MAX); threadFree(g_yh_th); g_yh_th = NULL; g_yh_on = 0;
+}
+static void g_yh_start(void) {
+    int want = 1;   /* Old 3DS JoJo 0-100 s: 30.45 -> 29.68 ms per 3D pair, busy 89 -> 85% */
+#ifdef LAB_AUTOPLAY
+    want = g_lab_y2rthr;
+#endif
+    if (!want || g_yh_th) return;
+    LightEvent_Init(&g_yh_go, RESET_ONESHOT); LightEvent_Init(&g_yh_issued, RESET_STICKY);
+    LightEvent_Signal(&g_yh_issued);          /* nothing pending */
+    g_yh_quit = 0;
+    s32 prio = 0x30; svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_yh_th = threadCreate(g_yh_fn, NULL, 8 * 1024, prio - 2, 0, false);
+    g_yh_on = g_yh_th != NULL;
+}
+static void g_y2r_start(AVFrame *o, C3D_Tex *tex, int W, int H) {
+    if (g_yh_on) {
+        g_yh_d[0] = o->data[0]; g_yh_d[1] = o->data[1]; g_yh_d[2] = o->data[2];
+        g_yh_tex = tex; g_yh_W = W; g_yh_H = H;
+        LightEvent_Clear(&g_yh_issued);
+        LightEvent_Signal(&g_yh_go);
+        return;
+    }
+    uint8_t *const d[3] = { o->data[0], o->data[1], o->data[2] };
+    g_y2r_start_now(d, tex, W, H);
+}
 /* NOTE: uses the raw cache syscall, NOT C3D_TexFlush (which goes through the shared GSP session) --
  * this runs on the decode thread and must not touch GSP while the main thread renders. */
 static void g_y2r_wait(C3D_Tex *tex) {
     LT0
+    if (g_yh_on) LightEvent_Wait(&g_yh_issued);   /* the helper has issued this conversion */
     if (R_FAILED(svcWaitSynchronization(g_y2r_done, 300000000LL)))
         Y2RU_StopConversion();   /* timed out: clear the wedged conversion so the NEXT frame can
                                   * convert -- self-heals in-session instead of black-until-reopen */
