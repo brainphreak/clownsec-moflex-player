@@ -1291,7 +1291,38 @@ static int g_desc_scroll = 0, g_desc_over = 0, g_desc_total = 0;
  * then ran over the "more..." hint and off the bottom of the screen. Set by draw_info_top() from
  * where the text actually starts; the scroll handlers use it for the last scroll position. */
 static int g_desc_lines = DESC_LINES;
-#define DESC_HINT_Y 228                 /* the "more... ZL/ZR" hint row */
+/* Library / catalog lists: scroll the top screen's description. The CIRCLE PAD does it (every 3DS
+ * has one; an Old 3DS has no ZL/ZR), in whole-line steps, faster the further it's pushed: from
+ * ~4 lines/s just past the dead zone to ~30 at the rim. ZL/ZR still page it (4 lines) where they
+ * exist. The d-pad stays on the list, and L/R only jump letter groups -- L+up/down used to scroll
+ * here, but pressing L to start that always jumped to another title first.
+ * Returns 1 when the scroll moved (redraw). */
+static int desc_scroll_input(u32 kdown) {
+    static int acc = 0;                       /* 1/1000 lines, carried between frames */
+    if (!g_desc_over) { acc = 0; return 0; }
+    int before = g_desc_scroll;
+    if (kdown & KEY_ZR) g_desc_scroll += 4;
+    if (kdown & KEY_ZL) g_desc_scroll -= 4;
+    circlePosition cp; hidCircleRead(&cp);
+    int dy = -cp.dy, mag = dy < 0 ? -dy : dy;     /* (pad up = +dy; up scrolls back) */
+    const int DEAD = 24, FULL = 150;
+    if (mag <= DEAD) acc = 0;
+    else {
+        if (mag > FULL) mag = FULL;
+        int t = (mag - DEAD) * 1000 / (FULL - DEAD);        /* 0..1000 */
+        int rate = 70 + t * t / 2000;                       /* ~0.07..0.57 lines/frame at 60 fps */
+        if ((dy > 0) != (acc > 0) && acc) acc = 0;           /* direction flipped */
+        acc += dy > 0 ? rate : -rate;
+        while (acc >= 1000)  { g_desc_scroll++; acc -= 1000; }
+        while (acc <= -1000) { g_desc_scroll--; acc += 1000; }
+    }
+    int last = g_desc_total - g_desc_lines;          /* never past the final line */
+    if (g_desc_scroll > last) g_desc_scroll = last;
+    if (g_desc_scroll < 0)    g_desc_scroll = 0;
+    if (g_desc_scroll == last || g_desc_scroll == 0) { if ((acc > 0 && g_desc_scroll == last) || (acc < 0 && g_desc_scroll == 0)) acc = 0; }
+    return g_desc_scroll != before;
+}
+#define DESC_HINT_Y 228                 /* the "more... circle pad" hint row */
 /* a highlighted line under the details for the NEXT draw_info_top (one-shot): Big Top's
  * "Y: watch together" on a film or episode */
 static const char *g_info_tip = NULL;
@@ -1350,11 +1381,10 @@ static void draw_info_top(const CatEntry *e, const u16 *poster) {
         ui_text_wrap_from(tx, &ty, 1, UI_INK, e->desc, 30, g_desc_lines, g_desc_scroll);
         g_desc_over = (total > g_desc_lines); g_desc_total = total;
         if (g_desc_over) {
-            /* Say that there is more, and which buttons reach it. A New 3DS has ZL/ZR; every
-             * console has L with up and down, so neither is left without a way down the page. */
+            /* Say that there is more, and how to reach it: the circle pad (every 3DS has one) */
             char hint[40];
             int shown = total - g_desc_scroll; if (shown > g_desc_lines) shown = g_desc_lines;
-            snprintf(hint, sizeof hint, "%s ZL/ZR or L+%s",
+            snprintf(hint, sizeof hint, "%s circle pad %s",
                      g_desc_scroll + shown < total ? "more..." : "end.",
                      g_desc_scroll > 0 ? "up/down" : "down");
             ui_text(tx, DESC_HINT_Y, 1, UI_DIM, hint);
@@ -2174,26 +2204,10 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (k & KEY_B) { leave = (ncat > 1) ? 1 : 2; break; }
         int want_dl = 0;
-        if (nav_repeat(k, kh, NAV_DOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }
-        if (nav_repeat(k, kh, NAV_UP, &hfu))   { if (csel > 0) csel--; redraw = 1; }
-        /* Scroll the description on the top screen. ZL/ZR where they exist; L held with up or
-         * down everywhere else, because an Old 3DS has no shoulder triggers and would
-         * otherwise be stuck looking at the first twelve lines forever. L on its own still
-         * jumps letter groups -- it is only a modifier while it is HELD with a direction. */
-        if (g_desc_over) {
-            int sd = 0;
-            if (k & KEY_ZR) sd = 1;
-            if (k & KEY_ZL) sd = -1;
-            if ((kh & KEY_L) && (k & KEY_DOWN)) sd = 1;
-            if ((kh & KEY_L) && (k & KEY_UP))   sd = -1;
-            if (sd) {
-                g_desc_scroll += sd * 4;
-                int last = g_desc_total - g_desc_lines;      /* never past the final line */
-                if (g_desc_scroll > last) g_desc_scroll = last;
-                if (g_desc_scroll < 0)    g_desc_scroll = 0;
-                redraw = 1;
-            }
-        }
+        /* the d-pad moves through the list; the circle pad scrolls the description (desc_scroll_input) */
+        if (nav_repeat(k, kh, KEY_DDOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }   /* (KEY_DOWN/UP include the circle pad) */
+        if (nav_repeat(k, kh, KEY_DUP, &hfu))   { if (csel > 0) csel--; redraw = 1; }
+        if (desc_scroll_input(k)) redraw = 1;
         if (k & KEY_RIGHT) { csel += BR_ROWS; if (csel > ni - 1) csel = ni - 1; redraw = 1; }
         if (k & KEY_LEFT)  { csel -= BR_ROWS; if (csel < 0) csel = 0; redraw = 1; }
         if (k & KEY_X) {   /* search WITHIN this view (whatever category/genre is filtered) */
@@ -2267,7 +2281,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
         /* marquee the selected long title (reveal, then reset) */
         { int nr = 0;
           if (ni && csel >= cscroll && csel < cscroll + BR_ROWS)
-              marquee_off(2000000 + csel, ui_text_w(1, cat[idx[csel]].name), (UI_W - 16) - 46, &nr);
+              marquee_off(2000000 + csel, ui_text_w(1, cat[idx[csel]].name), (UI_W - 16) - 46 - (cat[idx[csel]].super ? 14 : 0), &nr);
           else marquee_off(-3, 0, 0, &nr);
           if (nr) redraw = 1; }
         if (redraw) {
@@ -2288,7 +2302,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
                     ui_vgrad_round(8, ry, rw, rh, 7, TH_SEL, TH_SELLO);
                     ui_frame_round(8, ry, rw, rh, 7, UI_NEON, 1); }
                 if (ce->is_zip) icon_folder(18, ry + 3, UI_NEONP); else icon_movie(18, ry + 3, UI_NEONC);
-                int tx = 46, txr = UI_W - 16, ty = ry + (rh - 8) / 2, tw = ui_text_w(1, ce->name);
+                int tx = 46, txr = UI_W - 16 - (ce->super ? 14 : 0), ty = ry + (rh - 8) / 2, tw = ui_text_w(1, ce->name);   /* (room for the S: the title stops before it) */
                 u16 tc = selrow ? UI_WHITE : UI_INK;
                 if (tw <= txr - tx) ui_text(tx, ty, 1, tc, ce->name);
                 else if (selrow) ui_text_clipped(tx - g_mq_off, ty, 1, tc, ce->name, tx, txr);
@@ -3468,7 +3482,11 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
         idx[ni++] = i;
     }
     if (ni == 0) {
+#ifdef SOLO_PLAYER
+        msg_screen("VIDEOS", s_lib_search[0] ? "No videos match that search." : "Nothing here.");
+#else
         msg_screen("LIBRARY", s_lib_search[0] ? "No videos match that search." : "Nothing here.");
+#endif
         if (s_lib_search[0]) { s_lib_search[0] = 0; goto ll_rebuild; }   /* back to the unfiltered list */
         return LL_BACK;
     }
@@ -3491,26 +3509,10 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (k & KEY_B) { result = LL_BACK; break; }
         int play = 0, info = 0;
-        if (nav_repeat(k, kh, NAV_DOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }
-        if (nav_repeat(k, kh, NAV_UP, &hfu))   { if (csel > 0) csel--; redraw = 1; }
-        /* Scroll the description on the top screen. ZL/ZR where they exist; L held with up or
-         * down everywhere else, because an Old 3DS has no shoulder triggers and would
-         * otherwise be stuck looking at the first twelve lines forever. L on its own still
-         * jumps letter groups -- it is only a modifier while it is HELD with a direction. */
-        if (g_desc_over) {
-            int sd = 0;
-            if (k & KEY_ZR) sd = 1;
-            if (k & KEY_ZL) sd = -1;
-            if ((kh & KEY_L) && (k & KEY_DOWN)) sd = 1;
-            if ((kh & KEY_L) && (k & KEY_UP))   sd = -1;
-            if (sd) {
-                g_desc_scroll += sd * 4;
-                int last = g_desc_total - g_desc_lines;      /* never past the final line */
-                if (g_desc_scroll > last) g_desc_scroll = last;
-                if (g_desc_scroll < 0)    g_desc_scroll = 0;
-                redraw = 1;
-            }
-        }
+        /* the d-pad moves through the list; the circle pad scrolls the description (desc_scroll_input) */
+        if (nav_repeat(k, kh, KEY_DDOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }   /* (KEY_DOWN/UP include the circle pad) */
+        if (nav_repeat(k, kh, KEY_DUP, &hfu))   { if (csel > 0) csel--; redraw = 1; }
+        if (desc_scroll_input(k)) redraw = 1;
         if (k & KEY_RIGHT) { csel += BR_ROWS; if (csel > ni - 1) csel = ni - 1; redraw = 1; }
         if (k & KEY_LEFT)  { csel -= BR_ROWS; if (csel < 0) csel = 0; redraw = 1; }
         if (k & KEY_R) { char cc = firstc(g_lib[idx[csel]].name); int i = csel;
@@ -3564,7 +3566,11 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
                 redraw = 1;    /* backed out of the episode list -> stay on the library list */
             } else { snprintf(out, cap, "%s", pe->url); result = LL_PLAY; break; }
         }
+#ifdef SOLO_PLAYER
+        if (info) { result = LL_BACK; break; }                   /* EXIT: the solo loop asks */
+#else
         if (info) { lib_getinfo_menu(idx, ni, csel); shown = -1; redraw = 1; }   /* This / All-missing */
+#endif
         if (csel != shown) { redraw = 1; phave = 0; settle = 0;
                              g_desc_scroll = 0; }   /* moved -> reload poster, rewind the blurb */
         /* Don't hit the SD for a poster while scrolling: a no-artwork ("Uncategorized") item
@@ -3584,12 +3590,20 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
         if (redraw) {
             ui_begin(GFX_BOTTOM);
             ui_vgrad_round(0, 0, UI_W, UI_H, 0, TH_BG1, UI_BG);
+#ifdef SOLO_PLAYER   /* a film's own app: its videos, always all of them */
+            ui_text(10, 8, 2, UI_NEON, "VIDEOS");
+#else
             ui_text(10, 8, 2, UI_NEON, "LIBRARY");
+#endif
             char hdr[24]; snprintf(hdr, sizeof hdr, "%d / %d", csel + 1, ni);
             ui_text(UI_W - (int)strlen(hdr) * 8 - 10, 12, 1, UI_NEONP, hdr);
             const char *fg = !strcmp(filt_genre, "\x01SUPER") ? "SUPER MOFLEX" : filt_genre;
         char sh[80]; snprintf(sh, sizeof sh, "%s%s%s", filt_cat[0] ? filt_cat : "All", fg[0] ? " / " : "", fg);
-            ui_text_left_fit(10, 30, 1, UI_NEONC, sh, UI_W - 20);
+#ifdef SOLO_PLAYER
+            if (s_lib_search[0]) snprintf(sh, sizeof sh, "Search: %s", s_lib_search);   /* (else nothing to say) */
+            else sh[0] = 0;
+#endif
+            if (sh[0]) ui_text_left_fit(10, 30, 1, UI_NEONC, sh, UI_W - 20);
             ui_fill_round(8, 42, UI_W - 16, 1, 0, TH_LINE);
             for (int r = 0; r < BR_ROWS; r++) { int i = cscroll + r; if (i >= ni) break;
                 const CatEntry *ce = &g_lib[idx[i]];
@@ -3600,7 +3614,6 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
                 icon_movie(18, ry + 3, UI_NEONC);
                 { int st = vid_status(idx[i]); if (st >= 0) draw_status(9, ry + (rh - 9) / 2, st); }   /* first in the row */
                 int tx = 46, txr = UI_W - 16, ty = ry + (rh - 8) / 2;
-                if (ce->super) txr -= 14;                       /* reserve room for the S marker */
                 char yr[8] = "";
                 if (ce->year > 0) { snprintf(yr, sizeof yr, "%d", ce->year); txr -= 40; }   /* reserve room for the year */
                 int tw = ui_text_w(1, ce->name);
@@ -3610,10 +3623,9 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
                 else { char disp[NAMELEN]; snprintf(disp, sizeof disp, "%s", ce->name);
                     int cm = (txr - tx) / 8; if ((int)strlen(disp) > cm) disp[cm] = 0; ui_text(tx, ty, 1, tc, disp); }
                 if (yr[0]) ui_text(UI_W - 16 - ui_text_w(1, yr), ty, 1, selrow ? UI_NEONC : UI_GRAY, yr);
-                if (ce->super) {   /* SUPER MOFLEX marker: fixed slot left of the year column */
-                    int sx = UI_W - 16 - (yr[0] ? 40 : 0) - 12;
-                    ui_text(sx, ty, 1, UI_NEON, "S");
-                }
+                /* (no "S" for a SUPER MOFLEX here any more: the top screen says SUPER for the selected
+                 * one, and the marker only took room from long titles -- and the marquee, which didn't
+                 * count it, stopped two letters short of their end) */
             }
             if (ni > BR_ROWS) { int th = BR_ROWS * BR_ROWH - 6, ty = BR_LIST_Y, maxs = ni - BR_ROWS;
                 int hh = th * BR_ROWS / ni; if (hh < 12) hh = 12; int hy = ty + (th - hh) * cscroll / maxs;
@@ -3622,7 +3634,11 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
             const char *sm = *sortmode == 0 ? "Sort: Title" : *sortmode == 1 ? "Sort: Year"
                            : *sortmode == 2 ? "Sort: Date" : "Sort: Watched";
             ui_button(8, 210, 96, 26, "PLAY", 0, UI_NEON);
+#ifdef SOLO_PLAYER
+            ui_button(108, 210, 100, 26, "EXIT", 0, UI_NEONC);   /* (the info comes with the film: nothing to fetch) */
+#else
             ui_button(108, 210, 100, 26, "INFO", 0, UI_NEONC);
+#endif
             ui_button(212, 210, 100, 26, sm, 0, UI_NEONP);
             ui_present();
             draw_info_top(&g_lib[idx[csel]], phave == 1 ? poster : NULL);
@@ -5476,8 +5492,10 @@ static MoflexResult play_movie(const char *path) {
         cia_set_selection(path, list[sel].off, list[sel].size, title_src == titlebuf ? titlebuf : NULL);
     }
     snprintf(g_now_playing_path, sizeof(g_now_playing_path), "%s", path);
+#ifndef SOLO_PLAYER        /* (a film's own app: those lists belong to the main player, and its films aren't on the SD) */
     lastplay_save(path);   /* survive app restarts */
     recent_add(path);      /* RECENTLY PLAYED list */
+#endif
     { const char *base = strrchr(title_src, '/'); base = base ? base + 1 : title_src;
       snprintf(g_now_playing, sizeof(g_now_playing), "%s", base);
       size_t L = strlen(g_now_playing);   /* hide extension in the title */
@@ -6841,9 +6859,15 @@ static void system_info_screen(void) {
             PTMU_GetBatteryLevel(&lvl); PTMU_GetBatteryChargeState(&chg); ptmuExit();
             snprintf(bat, sizeof bat, "%d/5%s", lvl, chg ? ", charging" : "");
         } }
+#ifdef SOLO_PLAYER
+    (void)bt;
+    snprintf(m, sizeof m, "Player: CLOWNSEC %s\n3DS: %s\nSD card: %s\nBattery: %s",
+             BUILD_TAG, isnew ? "New 3DS" : "Old 3DS", sd, bat);
+#else
     bt_cfg_load_name(bt, sizeof bt);
     snprintf(m, sizeof m, "Player: %s\n3DS: %s\nIP address: %s\nWi-Fi: %d/3 bars\nSD card: %s\nBattery: %s\nBig Top: %s",
              BUILD_TAG, isnew ? "New 3DS" : "Old 3DS", ip, osGetWifiStrength(), sd, bat, bt);
+#endif
     msg_screen("SYSTEM INFO", m);
 }
 
@@ -6853,13 +6877,15 @@ static void settings_menu(void) {
         rows[n] = "PLAYBACK DEFAULTS"; act[n++] = 0;
         if (s_idle_sel < 0) idle_cfg_load();
         snprintf(r2, sizeof r2, "SCREENS OFF AFTER: %s", idle_name(s_idle_sel)); rows[n] = r2; act[n++] = 4;
+#ifndef SOLO_PLAYER   /* a film's own app: only what playing needs */
         {   bool isnew = false; APT_CheckNew3DS(&isnew);   /* Plex needs a New 3DS (H.264) */
             if (isnew) { rows[n] = "PLEX SERVER"; act[n++] = 2; } }
         rows[n] = "BIG TOP SERVER"; act[n++] = 3;
         if (g_extplay_ok) { snprintf(r1, sizeof r1, "OLD 3DS: PLAY MOVIES WITH..."); rows[n] = r1; act[n++] = 1; }
+#endif
         rows[n] = "SYSTEM INFO"; act[n++] = 5;
         rows[n] = "DONE"; act[n++] = -1;
-        int c = ui_menu("SETTINGS", g_extplay_ok ? "Audio, subtitles and players" : "Audio and subtitles", rows, n);
+        int c = ui_menu("SETTINGS", NULL, rows, n);   /* (no subtitle: the rows say what's here) */
         if (c < 0 || act[c] < 0) return;
         if (act[c] == 0) playback_defaults_screen();
         else if (act[c] == 2) plex_setup();
@@ -8134,6 +8160,66 @@ static int play_and_handle(const char *path, int origin) {
     }
 }
 
+/* ---------- SOLO_PLAYER: a film's own app (Moflex Studio packs the player with one or more films in
+ * its RomFS, romfs:/films). It opens on the library's SHOW ALL list of those films; B or EXIT asks to
+ * leave. No network, updates, SD scan, Big Top, store or downloads; the player's buttons read
+ * OPEN VIDEO (back to the list) / SETTINGS / EXIT. Resume, volume and picture settings are the main
+ * player's (sdmc:/moflex_player): the same film resumes in either. ---------- */
+#ifdef SOLO_PLAYER
+#define SOLO_DIR "romfs:/films/"         /* (lib_scan_dir joins dir + name: the slash is needed) */
+static void solo_load_library(void) {
+    if (!g_lib) g_lib = (CatEntry *)malloc(sizeof(CatEntry) * LIB_MAX);
+    if (!g_lib) return;
+    g_lib_n = 0; s_scan_stop = 0;
+    mkdir("sdmc:/moflex_player", 0777);           /* resume/settings live with the main player's */
+    lib_scan_dir(SOLO_DIR, 0);
+    for (int i = 0; i < g_lib_n; i++) {           /* the SUPER MOFLEX info + poster, as a scan imports them */
+        g_lib[i].super = entry_super(&g_lib[i], g_lib[i].audio_langs, sizeof g_lib[i].audio_langs,
+                                     g_lib[i].sub_langs, sizeof g_lib[i].sub_langs, NULL) ? 1 : 0;
+        if (!g_lib[i].super || movieinfo_have(g_lib[i].url)) continue;
+        char rep[PATHLEN + NAMELEN];
+        if (g_lib[i].is_zip == 2) { if (show_first_episode(&g_lib[i], rep, sizeof rep)) trailer_import_movieinfo_key(rep, g_lib[i].url, 1); }
+        else trailer_import_movieinfo(g_lib[i].url);
+        int sup = g_lib[i].super; char au[48], sb[64];
+        snprintf(au, sizeof au, "%s", g_lib[i].audio_langs); snprintf(sb, sizeof sb, "%s", g_lib[i].sub_langs);
+        lib_refresh_entry(i);
+        g_lib[i].super = sup;
+        snprintf(g_lib[i].audio_langs, sizeof g_lib[i].audio_langs, "%s", au);
+        snprintf(g_lib[i].sub_langs, sizeof g_lib[i].sub_langs, "%s", sb);
+    }
+}
+/* 1 = leave the app */
+static int solo_play(const char *path) {
+    MoflexResult r = play_movie(path);
+    for (;;) {
+        if (r == MOFLEX_EOF && g_now_playing_path[0]) {       /* a series: on to the next episode */
+            char nxt[PATHLEN + NAMELEN];
+            if (next_episode_path(g_now_playing_path, nxt, sizeof nxt) && next_episode_prompt(g_now_playing_path, nxt)) {
+                r = play_movie(nxt); continue;
+            }
+        }
+        if (r == MOFLEX_QUIT_MANAGE) { settings_menu(); return 0; }   /* the SETTINGS button */
+        if (r == MOFLEX_QUIT_ADD || r == MOFLEX_QUIT_EXIT) return 1;  /* the EXIT button / app closed */
+        return 0;                                                       /* B, OPEN VIDEO, the end: the list */
+    }
+}
+static void solo_main(void) {
+    solo_load_library();
+    if (g_lib_n == 0) { msg_screen("CLOWNSEC PLAYER", "This app has no films in it."); return; }
+    u16 *poster = (u16 *)malloc((size_t)POSTER_W * POSTER_H * sizeof(u16));
+    int sortmode = 0;
+    while (aptMainLoop()) {
+        char path[PATHLEN + NAMELEN];
+        gfxSet3D(false);
+        if (g_now_playing_path[0]) snprintf(s_lib_presel, sizeof s_lib_presel, "%s", g_now_playing_path);
+        int r = library_list("", "", poster, &sortmode, path, sizeof path);
+        if (r == LL_PLAY) { if (solo_play(path)) break; continue; }
+        if (prompt2("EXIT", "Close this app?", "EXIT", "STAY") == 0) break;
+    }
+    free(poster);
+}
+#endif
+
 /* ---------- main ---------- */
 
 #define SOC_BUF_SZ 0x100000
@@ -8313,14 +8399,20 @@ int main(void) {
     moflex_set_idle_step_hook(idle_step_cb);   /* the player's battery menu sets Screens off after */
 
     /* sockets: init once, shared by the web server (UPLOAD) and curl (DOWNLOAD) */
+#ifndef SOLO_PLAYER    /* a film's own app never goes online */
     u32 *soc_buf = (u32 *)memalign(0x1000, SOC_BUF_SZ);
     if (soc_buf) socInit(soc_buf, SOC_BUF_SZ);
-    downloader_prime();   /* instant: real curl_global_init now happens lazily on a worker (keeps startup snappy) */
+    downloader_prime();
+#endif   /* instant: real curl_global_init now happens lazily on a worker (keeps startup snappy) */
 
     gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);   /* match ui_gfx (u16) */
     consoleInit(GFX_BOTTOM, NULL);
     gfxSetDoubleBuffering(GFX_BOTTOM, false);
     branding_show();                                  /* 3D CLOWNSEC logo on top */
+#ifdef SOLO_PLAYER
+    solo_main();
+    goto solo_teardown;
+#endif
 #ifdef LAB_AUTOPLAY
     lab_autoplay();
     goto lab_teardown;
@@ -8358,6 +8450,10 @@ int main(void) {
 #ifdef LAB_AUTOPLAY
 lab_teardown:
 #endif
+#ifdef SOLO_PLAYER
+solo_teardown:
+#endif
+#ifndef SOLO_PLAYER   /* (the solo app started none of these: waiting on them would only delay the exit) */
     s_dt_abort = 1;   /* stop the background SD walk before teardown */
     for (int w = 0; w < 20 && !s_dt_done && !s_dt_consumed; w++) svcSleepThread(25 * 1000 * 1000LL);
     for (int w = 0; w < 30 && !s_dtw_exit; w++) svcSleepThread(100 * 1000 * 1000LL);   /* update fetch too */
@@ -8365,6 +8461,7 @@ lab_teardown:
     dlw_stop_wait();   /* abort any in-flight background download (partial kept) */
     downloader_exit();
     socExit();
+#endif
     ndspExit();
     romfsExit();
     gfxExit();

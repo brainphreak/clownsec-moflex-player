@@ -2042,8 +2042,13 @@ static void panel_draw(const char *title, int64_t cur, int64_t dur, int playing)
     /* action buttons: SAME row as the home screen (OPEN VIDEO / MANAGE / ADD VIDEO) */
     ui_text(6, 190, 1, UI_INK, "Y=SUBS X=DARK A=PLAY L+R=LOCK");   /* key map (B=back is universal) */
     ui_button(BKB_X, BTN_Y, BKB_W, BTN_H, "OPEN VIDEO", 0, UI_NEON);
+#ifdef SOLO_PLAYER   /* a film's own app: MANAGE -> SETTINGS, ADD VIDEO -> EXIT (same return codes) */
+    ui_button(OPB_X, BTN_Y, OPB_W, BTN_H, "SETTINGS",   0, UI_NEON);
+    ui_button(EXB_X, BTN_Y, EXB_W, BTN_H, "EXIT",       0, UI_NEON);
+#else
     ui_button(OPB_X, BTN_Y, OPB_W, BTN_H, "MANAGE",     0, UI_NEON);
     ui_button(EXB_X, BTN_Y, EXB_W, BTN_H, "ADD VIDEO",  0, UI_NEON);
+#endif
 
     if (g_touch_locked)   /* below the battery so a long movie title can't overlap it */
         ui_text(UI_W - 8 - ui_text_w(1, "LOCKED"), 38, 1, UI_NEONC, "LOCKED");
