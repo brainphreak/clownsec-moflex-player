@@ -530,6 +530,18 @@ static void icon_movie(int x, int y, u16 c);
 static void icon_file(int x, int y, u16 c);
 static void strip_ext(char *d);
 static int  ui_menu(const char *title, const char *subtitle, const char *const *items, int n);
+/* START in a list or menu goes straight to the home screen: it sets g_go_home, and every list and
+ * menu (catalog_pick, ui_menu, the library and catalog lists, OPEN VIDEO, DOWNLOAD) then backs out
+ * at once, as if B were pressed, until the home screen clears it. (Not in the single-film app.) */
+static int g_go_home;
+static int go_home(u32 kdown) {
+#ifndef SOLO_PLAYER
+    if (kdown & KEY_START) g_go_home = 1;
+#else
+    (void)kdown;
+#endif
+    return g_go_home;
+}
 static int  scrape_one(const char *moviepath);           /* Get Info for one movie (defined later) */
 static int  lib_add_local(const char *path);             /* a file that just appeared on the card */
 static void lib_getinfo_menu(int *idx, int ni, int csel); /* library Get Info: this / all-missing (defined later) */
@@ -1906,7 +1918,7 @@ static int catalog_pick(const char *title, const char *subtitle, char items[][64
     while (aptMainLoop()) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
-        if (k & KEY_B) return -1;
+        if ((k & KEY_B) || go_home(k)) return -1;
         if (k & KEY_X) return -4;   /* search (callers that don't search treat it as back) */
         if ((k & KEY_Y) && yok && !has_extra && !(show_all && sel == 0)) return -1000 - (sel - (show_all ? 1 : 0));
         /* same fast navigation as the movie lists: hold to repeat, left/right = page jump */
@@ -2247,6 +2259,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (k & KEY_B) { leave = (ncat > 1) ? 1 : 2; break; }
+        if (go_home(k)) { leave = 2; break; }   /* START: out of the catalog, to the home screen */
         int want_dl = 0;
         /* the d-pad moves through the list; the circle pad scrolls the description (desc_scroll_input) */
         if (nav_repeat(k, kh, KEY_DDOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }   /* (KEY_DOWN/UP include the circle pad) */
@@ -2351,8 +2364,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
                 u16 tc = selrow ? UI_WHITE : UI_INK;
                 if (tw <= txr - tx) ui_text(tx, ty, 1, tc, ce->name);
                 else if (selrow) ui_text_clipped(tx - g_mq_off, ty, 1, tc, ce->name, tx, txr);
-                else { char disp[NAMELEN]; snprintf(disp, sizeof disp, "%s", ce->name);
-                    int cm = (txr - tx) / 8; if ((int)strlen(disp) > cm) disp[cm] = 0; ui_text(tx, ty, 1, tc, disp); }
+                else ui_text_left_fit(tx, ty, 1, tc, ce->name, txr - tx);   /* cut with ".." (on a whole character) */
                 if (ce->super) ui_text(UI_W - 18 - ui_text_w(1, "S"), ty, 1, UI_NEON, "S");
             }
             if (ni > BR_ROWS) { int th = BR_ROWS * BR_ROWH - 6, ty = BR_LIST_Y, maxs = ni - BR_ROWS;
@@ -2793,6 +2805,7 @@ static void ep_draw_top(int i) {
     }
 }
 
+static char s_ep_presel[PATHLEN + NAMELEN];   /* the episode show_pick_episode opens on (one call) */
 static int show_pick_episode(const char *showname, const char *url, char *out, size_t cap) {
     static char eps[EP_MAX][64];
     static signed char epst[EP_MAX];
@@ -2813,6 +2826,10 @@ static int show_pick_episode(const char *showname, const char *url, char *out, s
     for (int i = 0; i < g_lib_n; i++)                             /* the series entry, for fallback */
         if (!strcmp(g_lib[i].url, url)) { s_ep_show = g_lib[i]; s_ep_have_show = 1; break; }
     s_pick_top = ep_draw_top;
+    if (s_ep_presel[0]) {   /* back from an episode: open on it */
+        for (int i = 0; i < n; i++) if (!strcmp(s_epfile[i], s_ep_presel)) { s_pick_init = i; break; }
+        s_ep_presel[0] = 0;
+    }
     int c = catalog_pick("EPISODES", showname, eps, n, 0, NULL);
     if (c < 0) return 0;
     snprintf(out, cap, "%s", s_epfile[c]);
@@ -3452,6 +3469,7 @@ static void lib_add_extracted(const char *folder, const CatEntry *src) {
 enum { LL_BACK = 0, LL_PLAY = 1, LL_RESCAN = 2 };
 static char s_lib_search[64] = "";   /* active library search query ("" = off) */
 static char s_lib_last_cat[32] = "", s_lib_last_genre[32] = "";   /* filters of the last list shown */
+static int  s_lib_reopen_ep;                                     /* lib_resume_list: reopen the played episode's show */
 static char s_lib_presel[PATHLEN + NAMELEN] = "";                 /* highlight this url on next list open */
 static int lib_idxbuf[LIB_MAX];
 
@@ -3537,24 +3555,30 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
     }
     g_scat = g_lib; g_smode = *sortmode; qsort(idx, ni, sizeof(int), idx_cmp);
 
-    int csel = 0, cscroll = 0, redraw = 1, hfu = 0, hfd = 0;
+    int csel = 0, cscroll = 0, redraw = 1, hfu = 0, hfd = 0, reopen_ep = 0;
     if (s_lib_presel[0]) {   /* BACK from the player: highlight the movie that was playing */
         for (int i = 0; i < ni; i++) {
             CatEntry *e = &g_lib[idx[i]];
             size_t ul = strlen(e->url);
-            if (!strcmp(e->url, s_lib_presel) ||   /* exact, or the SHOW folder of a played episode */
-                (e->is_zip == 2 && !strncmp(s_lib_presel, e->url, ul) && s_lib_presel[ul] == '/')) { csel = i; break; }
+            if (!strcmp(e->url, s_lib_presel)) { csel = i; break; }
+            if (e->is_zip == 2 && !strncmp(s_lib_presel, e->url, ul) && s_lib_presel[ul] == '/') {   /* the SHOW of a played episode */
+                csel = i;
+                if (s_lib_reopen_ep) { reopen_ep = 1; snprintf(s_ep_presel, sizeof s_ep_presel, "%s", s_lib_presel); }
+                break;
+            }
         }
         s_lib_presel[0] = 0;   /* one-shot (the follow logic scrolls it into view) */
     }
+    s_lib_reopen_ep = 0;
     int shown = -1, phave = 0, settle = 0;
     int td = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmv = 0, tbar = 0, result = -1, marq_off = 0;
     Fling fl = {0};
     while (aptMainLoop() && result < 0) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
-        if (k & KEY_B) { result = LL_BACK; break; }
+        if ((k & KEY_B) || go_home(k)) { result = LL_BACK; break; }
         int play = 0, info = 0;
+        if (reopen_ep) { reopen_ep = 0; play = 1; }   /* back from an episode: straight into its show's episode list */
         /* the d-pad moves through the list; the circle pad scrolls the description (desc_scroll_input) */
         if (nav_repeat(k, kh, KEY_DDOWN, &hfd)) { if (csel < ni - 1) csel++; redraw = 1; }   /* (KEY_DOWN/UP include the circle pad) */
         if (nav_repeat(k, kh, KEY_DUP, &hfu))   { if (csel > 0) csel--; redraw = 1; }
@@ -3667,8 +3691,7 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
                 u16 tc = selrow ? UI_WHITE : UI_INK;
                 if (tw <= txr - tx) ui_text(tx, ty, 1, tc, ce->name);
                 else if (selrow) ui_text_clipped(tx - marq_off, ty, 1, tc, ce->name, tx, txr);
-                else { char disp[NAMELEN]; snprintf(disp, sizeof disp, "%s", ce->name);
-                    int cm = (txr - tx) / 8; if ((int)strlen(disp) > cm) disp[cm] = 0; ui_text(tx, ty, 1, tc, disp); }
+                else ui_text_left_fit(tx, ty, 1, tc, ce->name, txr - tx);   /* cut with ".." (on a whole character) */
                 if (yr[0]) ui_text(UI_W - 16 - ui_text_w(1, yr), ty, 1, selrow ? UI_NEONC : UI_GRAY, yr);
                 /* (no "S" for a SUPER MOFLEX here any more: the top screen says SUPER for the selected
                  * one, and the marker only took room from long titles -- and the marquee, which didn't
@@ -3857,7 +3880,7 @@ static void download_screen(void) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         int total = nsources + 2;   /* + URL download + add source */
-        if (k & KEY_B) break;
+        if ((k & KEY_B) || go_home(k)) break;
         { static int hd, hu;
           if (nav_repeat(k, kh, NAV_DOWN, &hd)) { m = (m + 1) % total; redraw = 1; }
           if (nav_repeat(k, kh, NAV_UP, &hu))   { m = (m - 1 + total) % total; redraw = 1; } }
@@ -3926,7 +3949,7 @@ static int ui_menu(const char *title, const char *subtitle, const char *const *i
     while (aptMainLoop()) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
-        if (k & KEY_B) return -1;
+        if ((k & KEY_B) || go_home(k)) return -1;
         if (nav_repeat(k, kh, NAV_DOWN, &hfd)) { sel = (sel + 1) % n; redraw = 1; }
         if (nav_repeat(k, kh, NAV_UP, &hfu))   { sel = (sel + n - 1) % n; redraw = 1; }
         if (k & KEY_A) return sel;
@@ -5675,8 +5698,7 @@ static void browser_draw_gfx(int mode) {
         } else if (selrow) {   /* marquee the selected long title (reveal, then reset) */
             ui_text_clipped(tx - g_mq_off, ty, 1, tc, disp, tx, txr);
         } else {
-            int cmax = (txr - tx) / 8; if ((int)strlen(disp) > cmax) disp[cmax] = 0;
-            ui_text(tx, ty, 1, tc, disp);
+            ui_text_left_fit(tx, ty, 1, tc, disp, txr - tx);   /* cut with ".." (on a whole character) */
         }
     }
     if (nentries > BR_ROWS) {   /* scrollbar */
@@ -7145,6 +7167,7 @@ static void whatsnew_maybe_show(void) {
 static int home_gui(void) {
     static int bsel = 0;   /* remember the highlighted button across screens (B back keeps it) */
     static int s_whatsnew_done = 0;
+    g_go_home = 0;          /* START from a list: arrived */
     if (!s_whatsnew_done) { s_whatsnew_done = 1; whatsnew_maybe_show(); }
     sd_space_warn_once();   /* a nearly full card makes every write crawl: say so once */
     int redraw = 1;
@@ -8076,7 +8099,7 @@ static int open_pick(void) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld();
         int dn = nav_repeat(k, kh, NAV_DOWN, &hd), up = nav_repeat(k, kh, NAV_UP, &hu);
-        if (k & KEY_B) return -1;
+        if ((k & KEY_B) || go_home(k)) return -1;
         if (!isnew) {
             if (dn) { if (sel < 4) sel++; redraw = 1; }
             if (up) { if (sel > 0) sel--; redraw = 1; }
@@ -8210,6 +8233,7 @@ static int lib_resume_list(char *out, size_t cap) {
     u16 *poster = (u16 *)malloc((size_t)POSTER_W * POSTER_H * sizeof(u16));
     int sortmode = 0;
     snprintf(s_lib_presel, sizeof s_lib_presel, "%s", g_now_playing_path);
+    s_lib_reopen_ep = 1;
     int r = library_list(s_lib_last_cat, s_lib_last_genre, poster, &sortmode, out, cap);
     branding_show();
     free(poster);
