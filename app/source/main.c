@@ -5913,7 +5913,7 @@ static int custom_editor(void) {
     const int PVX = 12, PVY = ROWY + 3 * ROWH + 2, PVW = UI_W - 24, PVH = 66;   /* preview panel */
     const int PBW = 64, PBH = 22, PBX = PVX + PVW - PBW - 8, PBY = PVY + 22;   /* its PLAY button */
     const int BTY = 211, BTH = 26, BTW = 58, BTG = 4, BTX0 = (UI_W - 5 * BTW - 4 * BTG) / 2;
-    static const char *const blbl[5] = { "B CANCEL", "Y UNDO", "X REDO", "RESET", "A SAVE" };
+    static const char *const blbl[5] = { "CANCEL", "Y UNDO", "X REDO", "RESET", "SAVE" };   /* B / A as everywhere */
     #define CE_LOAD(i) do { for (int e_ = 0; e_ < ne; e_++) for (int c_ = 0; c_ < 3; c_++) \
         theme_custom_set(e_, c_, hist[i][e_][c_]); } while (0)
     while (aptMainLoop()) {
