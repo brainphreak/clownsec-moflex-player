@@ -224,6 +224,45 @@ static int nav_repeat(u32 kdown, u32 kheld, u32 mask, int *hf) {
     int interval = s > 75 ? 1 : (s > 30 ? 2 : 5);     /* accelerate the longer it's held */
     return (s % interval == 0) ? 1 : 0;
 }
+
+/* Touch fling: a list flicked with the stylus keeps gliding after it lets go, slowing to a stop.
+ * The list code still does its own drag (whole rows); these add the momentum:
+ *   fling_down() on the first touch (returns 1 when it caught a moving list: then that touch is
+ *   not a tap), fling_drag() every held frame, fling_up(moved) on release, and fling_step() once
+ *   a frame, which moves *scroll by whole rows of rowh px and returns 1 when it moved.
+ * Any button stops it. */
+typedef struct { int on, lasty; float v, acc; } Fling;
+static int fling_down(Fling *f, int py) { int was = f->on; f->on = 0; f->v = 0; f->acc = 0; f->lasty = py; return was; }
+static void fling_drag(Fling *f, int py) {
+    float d = (float)(py - f->lasty);
+    f->v = f->v * 0.35f + d * 0.65f;                 /* smoothed px per frame */
+    f->lasty = py;
+}
+static void fling_up(Fling *f, int moved) {
+    f->acc = 0;
+    f->on = moved && (f->v > 2.0f || f->v < -2.0f);
+    f->v *= 1.6f;                                     /* a flick should carry */
+    if (f->v > 90) f->v = 90; if (f->v < -90) f->v = -90;
+}
+static int fling_step(Fling *f, u32 kdown, u32 kheld, int *scroll, int maxs, int rowh) {
+    if (!f->on) return 0;
+    if (kheld & KEY_TOUCH) return 0;
+    if (kdown & ~KEY_TOUCH) { f->on = 0; return 0; }
+    f->acc += f->v;
+    f->v *= 0.95f;
+    int rows = (int)(f->acc / rowh);                  /* finger down = list down = scroll up */
+    f->acc -= rows * rowh;
+    int ns = *scroll - rows;
+    if (ns < 0) { ns = 0; f->on = 0; }
+    if (ns > maxs) { ns = maxs; f->on = 0; }
+    if (f->v < 0.6f && f->v > -0.6f) f->on = 0;
+    if (ns == *scroll) return 0;
+    *scroll = ns; return 1;
+}
+/* after the list was scrolled by touch, bring the selection into view (instead of the view
+ * snapping back to the selection) */
+#define KEEP_IN_VIEW(sel, top, vis, n) do { if ((sel) < (top)) (sel) = (top); \
+    if ((sel) > (top) + (vis) - 1) (sel) = (top) + (vis) - 1; if ((sel) > (n) - 1) (sel) = (n) - 1; } while (0)
 #define CATURL_PATH "sdmc:/moflex_player/catalog.txt"
 
 typedef struct { char name[NAMELEN]; int is_dir; } Entry;
@@ -1035,6 +1074,7 @@ static int pick_folder(char *out, size_t cap) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         static int td = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmv = 0;
+        static Fling fl;
         const int VIS = 5, ry0 = 54, rh = 28, gap = 4;
         if (nav_repeat(k, kh, NAV_DOWN, &hd)) { if (psel < total - 1) psel++; redraw = 1; }
         if (nav_repeat(k, kh, NAV_UP,   &hu)) { if (psel > 0) psel--;         redraw = 1; }
@@ -1042,17 +1082,18 @@ static int pick_folder(char *out, size_t cap) {
         if (k & KEY_Y) { s_show_hidden = !s_show_hidden; psel = 0; pscroll = 0; rescan = 1; continue; }
         int newf = (k & KEY_X) ? 1 : 0, act = (k & KEY_A) ? psel : -1;
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = pscroll; tmv = 0; }
-        else if ((kh & KEY_TOUCH) && td) { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1;
+        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = pscroll; tmv = fling_down(&fl, tp.py); }
+        else if ((kh & KEY_TOUCH) && td) { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1; fling_drag(&fl, tp.py);
             if (tmv && total > VIS) { int maxs = total - VIS, ns = tsc0 - dy / (rh + gap);
-                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != pscroll) { pscroll = ns; redraw = 1; } } }
-        else if ((ku & KEY_TOUCH) && td) { td = 0;
+                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != pscroll) { pscroll = ns; KEEP_IN_VIEW(psel, pscroll, VIS, total); redraw = 1; } } }
+        else if ((ku & KEY_TOUCH) && td) { td = 0; fling_up(&fl, tmv);
             if (!tmv) {
                 if (ty0 >= 210 && ty0 < 236) { if (tx0 < 100) act = 0; else if (tx0 < 206) newf = 1; else return 0; }
                 else if (ty0 >= ry0) { int i = pscroll + (ty0 - ry0) / (rh + gap);
                     if (i >= 0 && i < total && i < pscroll + VIS) { psel = i; act = i; } }
             }
         }
+        if (total > VIS && fling_step(&fl, k, kh, &pscroll, total - VIS, rh + gap)) { KEEP_IN_VIEW(psel, pscroll, VIS, total); redraw = 1; }
         if (newf) {                                /* create a new folder here */
             char nm[NAMELEN] = "";
             SwkbdState s; swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, -1);
@@ -1857,6 +1898,7 @@ static int catalog_pick(const char *title, const char *subtitle, char items[][64
     int has_extra = (extra && extra[0]) ? 1 : 0;
     int total = n + (show_all ? 1 : 0) + has_extra;
     int sel = 0, top = 0, redraw = 1, td = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmv = 0;
+    Fling fl = {0};
     if (s_pick_init > 0) sel = s_pick_init < total ? s_pick_init : (total ? total - 1 : 0);
     s_pick_init = 0;   /* one-shot (the follow logic below scrolls it into view) */
     int hfu = 0, hfd = 0, hfl = 0, hfr = 0;
@@ -1875,13 +1917,14 @@ static int catalog_pick(const char *title, const char *subtitle, char items[][64
         if (nav_repeat(k, kh, KEY_LEFT, &hfl))  { sel -= VIS; if (sel < 0) sel = 0; redraw = 1; }
         int act = (k & KEY_A) ? sel : -1;
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmv = 0; }
-        else if ((kh & KEY_TOUCH) && td) { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1;
+        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmv = fling_down(&fl, tp.py); }
+        else if ((kh & KEY_TOUCH) && td) { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1; fling_drag(&fl, tp.py);
             if (tmv && total > VIS) { int maxs = total - VIS, ns = tsc0 - dy / (rh + gap);
-                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != top) { top = ns; redraw = 1; } } }
-        else if ((ku & KEY_TOUCH) && td) { td = 0; if (!tmv) for (int r = 0; r < VIS; r++) { int i = top + r; if (i >= total) break;
+                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != top) { top = ns; KEEP_IN_VIEW(sel, top, VIS, total); redraw = 1; } } }
+        else if ((ku & KEY_TOUCH) && td) { td = 0; fling_up(&fl, tmv); if (!tmv) for (int r = 0; r < VIS; r++) { int i = top + r; if (i >= total) break;
             int by = ry0 + r * (rh + gap); if (ty0 >= by && ty0 < by + rh) { sel = i; act = i; break; } } }
         (void)tx0;
+        if (total > VIS && fling_step(&fl, k, kh, &top, total - VIS, rh + gap)) { KEEP_IN_VIEW(sel, top, VIS, total); redraw = 1; }
         if (act >= 0) {
             if (has_extra && act == total - 1) return -3;        /* the extra (e.g. Rescan) item */
             if (show_all && act == 0) return -2;
@@ -2199,6 +2242,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
         int csel = 0, cscroll = 0, redraw = 1, hfu = 0, hfd = 0, requested = 0;
         int shown = -1, phave = 0, settle = 0;
         int td = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmv = 0, tbar = 0, leave = 0;
+        Fling fl = {0};
     while (aptMainLoop() && !leave) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
@@ -2235,16 +2279,16 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
         if (csel >= cscroll + BR_ROWS) cscroll = csel - BR_ROWS + 1;
         /* touch: list drag, scrollbar drag, tap a row, DOWNLOAD / Back buttons */
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = cscroll; tmv = 0; tbar = (tp.px >= UI_W - 14 && tp.py >= BR_LIST_Y && tp.py < 206); }
+        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = cscroll; tmv = fling_down(&fl, tp.py); tbar = (tp.px >= UI_W - 14 && tp.py >= BR_LIST_Y && tp.py < 206); }
         else if ((kh & KEY_TOUCH) && td) {
             int maxs = ni > BR_ROWS ? ni - BR_ROWS : 0;
             if (tbar) {   /* scrollbar: proportional jump through the whole list */
                 int th = BR_ROWS * BR_ROWH - 6, rel = tp.py - BR_LIST_Y; if (rel < 0) rel = 0; if (rel > th) rel = th;
                 int ns = th ? maxs * rel / th : 0; if (ns != cscroll) { cscroll = ns; csel = cscroll; redraw = 1; } tmv = 1;
-            } else { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1;
+            } else { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1; fling_drag(&fl, tp.py);
                 if (tmv && maxs) { int ns = tsc0 - dy / BR_ROWH; if (ns < 0) ns = 0; if (ns > maxs) ns = maxs;
-                    if (ns != cscroll) { cscroll = ns; redraw = 1; } } }
-        } else if ((ku & KEY_TOUCH) && td) { td = 0;
+                    if (ns != cscroll) { cscroll = ns; KEEP_IN_VIEW(csel, cscroll, BR_ROWS, ni); redraw = 1; } } }
+        } else if ((ku & KEY_TOUCH) && td) { td = 0; fling_up(&fl, tmv && !tbar);
             if (!tmv) {
                 if (ty0 >= 210 && ty0 < 236) {           /* DOWNLOAD / SORT / QUEUE */
                     if (tx0 < 104) want_dl = 1;
@@ -2255,6 +2299,7 @@ cb_rebuild:;   /* X-search inside the list jumps back here with filt_search set 
                     if (i >= 0 && i < ni && i < cscroll + BR_ROWS) { csel = i; redraw = 1; } }
             }
         }
+        if (ni > BR_ROWS && fling_step(&fl, k, kh, &cscroll, ni - BR_ROWS, BR_ROWH)) { KEEP_IN_VIEW(csel, cscroll, BR_ROWS, ni); redraw = 1; }
         if (leave) break;
         if (want_dl) {   /* background download: becomes next in line, list stays usable */
             CatEntry *e = &cat[idx[csel]];
@@ -3504,6 +3549,7 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
     }
     int shown = -1, phave = 0, settle = 0;
     int td = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmv = 0, tbar = 0, result = -1, marq_off = 0;
+    Fling fl = {0};
     while (aptMainLoop() && result < 0) {
         hidScanInput();
         u32 k = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
@@ -3533,15 +3579,15 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
         if (csel < cscroll) cscroll = csel;
         if (csel >= cscroll + BR_ROWS) cscroll = csel - BR_ROWS + 1;
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = cscroll; tmv = 0; tbar = (tp.px >= UI_W - 14 && tp.py >= BR_LIST_Y && tp.py < 206); }
+        if (k & KEY_TOUCH) { td = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = cscroll; tmv = fling_down(&fl, tp.py); tbar = (tp.px >= UI_W - 14 && tp.py >= BR_LIST_Y && tp.py < 206); }
         else if ((kh & KEY_TOUCH) && td) {
             int maxs = ni > BR_ROWS ? ni - BR_ROWS : 0;
             if (tbar) { int th = BR_ROWS * BR_ROWH - 6, rel = tp.py - BR_LIST_Y; if (rel < 0) rel = 0; if (rel > th) rel = th;
                 int ns = th ? maxs * rel / th : 0; if (ns != cscroll) { cscroll = ns; csel = cscroll; redraw = 1; } tmv = 1;
-            } else { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1;
+            } else { int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmv = 1; fling_drag(&fl, tp.py);
                 if (tmv && maxs) { int ns = tsc0 - dy / BR_ROWH; if (ns < 0) ns = 0; if (ns > maxs) ns = maxs;
-                    if (ns != cscroll) { cscroll = ns; redraw = 1; } } }
-        } else if ((ku & KEY_TOUCH) && td) { td = 0;
+                    if (ns != cscroll) { cscroll = ns; KEEP_IN_VIEW(csel, cscroll, BR_ROWS, ni); redraw = 1; } } }
+        } else if ((ku & KEY_TOUCH) && td) { td = 0; fling_up(&fl, tmv && !tbar);
             if (!tmv) {
                 if (ty0 >= 210 && ty0 < 236) {               /* PLAY / INFO / SORT */
                     if (tx0 < 104) play = 1;
@@ -3554,6 +3600,7 @@ ll_rebuild:;   /* X-search inside the list jumps back here with s_lib_search set
                 }
             }
         }
+        if (ni > BR_ROWS && fling_step(&fl, k, kh, &cscroll, ni - BR_ROWS, BR_ROWH)) { KEEP_IN_VIEW(csel, cscroll, BR_ROWS, ni); redraw = 1; }
         if (result >= 0) break;
         if (play) {
             CatEntry *pe = &g_lib[idx[csel]];
@@ -3803,7 +3850,8 @@ static void download_url_direct(void) {
 
 static void download_screen(void) {
     load_sources();
-    int m = 0, top = 0, redraw = 1, tdown = 0, tx0 = 0, ty0 = 0, tmoved = 0;
+    int m = 0, top = 0, redraw = 1, tdown = 0, tx0 = 0, ty0 = 0, tmoved = 0, tsc0 = 0;
+    Fling fl = {0};
     const int VIS = 5, bx = 16, bw = UI_W - 32, bh = 26, gap = 6, y0 = 56;
     while (aptMainLoop()) {
         hidScanInput();
@@ -3820,13 +3868,17 @@ static void download_screen(void) {
         int act = -1;
         if (k & KEY_A) act = m;
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tmoved = 0; }
-        else if ((kh & KEY_TOUCH) && tdown) { if (abs(tp.px - tx0) > 8 || abs(tp.py - ty0) > 8) tmoved = 1; }
-        else if ((ku & KEY_TOUCH) && tdown) { tdown = 0;
+        if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmoved = fling_down(&fl, tp.py); }
+        else if ((kh & KEY_TOUCH) && tdown) { if (abs(tp.px - tx0) > 8 || abs(tp.py - ty0) > 8) tmoved = 1;
+            fling_drag(&fl, tp.py);
+            if (tmoved && total > VIS) { int maxs = total - VIS, ns = tsc0 - (tp.py - ty0) / (bh + gap);   /* drag the list */
+                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != top) { top = ns; KEEP_IN_VIEW(m, top, VIS, total); redraw = 1; } } }
+        else if ((ku & KEY_TOUCH) && tdown) { tdown = 0; fling_up(&fl, tmoved);
             if (!tmoved) for (int r = 0; r < VIS; r++) { int i = top + r; if (i >= total) break;
                 int by = y0 + r * (bh + gap);
                 if (tx0 >= bx && tx0 < bx + bw && ty0 >= by && ty0 < by + bh) { m = i; act = i; break; } }
         }
+        if (total > VIS && fling_step(&fl, k, kh, &top, total - VIS, bh + gap)) { KEEP_IN_VIEW(m, top, VIS, total); redraw = 1; }
         if (act >= 0) {
             if (act < nsources) catalog_browse(&sources[act]);
             else if (act == nsources) download_url_direct();
@@ -5121,6 +5173,7 @@ static void do_paste(void) {
 /* Choose which embedded moflex to play when a CIA holds several. Returns index, or -1 = back. */
 static int pick_moflex(const char *ciapath, const CiaMoflex *list, int n) {
     int sel = 0, top = 0, redraw = 1, tdown = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmoved = 0;
+    Fling fl = {0};
     const int VIS = 5, ry0 = 54, rh = 30, gap = 4;
     while (aptMainLoop()) {
         hidScanInput();
@@ -5131,15 +5184,16 @@ static int pick_moflex(const char *ciapath, const CiaMoflex *list, int n) {
           if (nav_repeat(k, kh, NAV_UP, &hu))   { if (sel > 0) sel--; redraw = 1; } }
         if (k & KEY_A) return sel;
         touchPosition tp; hidTouchRead(&tp);
-        if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmoved = 0; }
+        if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = top; tmoved = fling_down(&fl, tp.py); }
         else if ((kh & KEY_TOUCH) && tdown) { int dy = tp.py - ty0;
-            if (dy > 6 || dy < -6) tmoved = 1;
+            if (dy > 6 || dy < -6) tmoved = 1; fling_drag(&fl, tp.py);
             if (tmoved && n > VIS) { int maxs = n - VIS, ns = tsc0 - dy / (rh + gap);
-                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != top) { top = ns; redraw = 1; } } }
-        else if ((ku & KEY_TOUCH) && tdown) { tdown = 0;
+                if (ns < 0) ns = 0; if (ns > maxs) ns = maxs; if (ns != top) { top = ns; KEEP_IN_VIEW(sel, top, VIS, n); redraw = 1; } } }
+        else if ((ku & KEY_TOUCH) && tdown) { tdown = 0; fling_up(&fl, tmoved);
             if (!tmoved) for (int r = 0; r < VIS; r++) { int i = top + r; if (i >= n) break;
                 int by = ry0 + r * (rh + gap);
                 if (ty0 >= by && ty0 < by + rh) return i; } }
+        if (n > VIS && fling_step(&fl, k, kh, &top, n - VIS, rh + gap)) { KEEP_IN_VIEW(sel, top, VIS, n); redraw = 1; }
         if (sel < top) top = sel; if (sel >= top + VIS) top = sel - VIS + 1;
         if (redraw) {
             ui_begin(GFX_BOTTOM);
@@ -5657,6 +5711,7 @@ static int browser(int mode, char *sel_out, size_t sel_cap) {
     int hfu = 0, hfd = 0;
     int top_sel = -1, top_settle = 0, top_pending = 1;   /* debounced top-screen render (play mode) */
     int tdown = 0, tx0 = 0, ty0 = 0, tsc0 = 0, tmoved = 0;   /* touch state (play mode) */
+    Fling fl = {0};
     while (aptMainLoop()) {
         hidScanInput();
         u32 k = hidKeysDown();
@@ -5707,17 +5762,19 @@ static int browser(int mode, char *sel_out, size_t sel_cap) {
         /* ---- touch: drag to scroll, tap a row, tap an action button (both modes) ---- */
         {
             touchPosition tp; hidTouchRead(&tp);
-            if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = scroll; tmoved = 0; }
+            if (k & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; tsc0 = scroll; tmoved = fling_down(&fl, tp.py); }
             else if ((kh & KEY_TOUCH) && tdown) {
                 int dy = tp.py - ty0;
                 if (dy > 6 || dy < -6) tmoved = 1;
+                fling_drag(&fl, tp.py);
                 if (tmoved && nentries > BR_ROWS) {
                     int maxs = nentries - BR_ROWS, ns = tsc0 - dy / BR_ROWH;
                     if (ns < 0) ns = 0; if (ns > maxs) ns = maxs;
-                    if (ns != scroll) { scroll = ns; browser_redraw(mode); }
+                    if (ns != scroll) { scroll = ns; KEEP_IN_VIEW(sel, scroll, BR_ROWS, nentries); browser_redraw(mode); }
                 }
             } else if ((ku & KEY_TOUCH) && tdown) {
                 tdown = 0;
+                fling_up(&fl, tmoved);
                 if (!tmoved) {
                     int acted = 0;
                     for (int i = 0; i < 3 && !acted; i++) {   /* action buttons */
@@ -5757,6 +5814,8 @@ static int browser(int mode, char *sel_out, size_t sel_cap) {
                 }
             }
         }
+        if (nentries > BR_ROWS && fling_step(&fl, k, kh, &scroll, nentries - BR_ROWS, BR_ROWH)) {
+            KEEP_IN_VIEW(sel, scroll, BR_ROWS, nentries); browser_redraw(mode); }
         /* marquee: reveal the selected row's long title, then reset (both modes) */
         {
             int nr = 0;
@@ -5830,65 +5889,103 @@ static void theme_full_preview(void) {
 }
 
 /* CUSTOM colour editor. Its own chrome is fixed (stays readable whatever colours you pick); a
- * small preview panel shows the live theme, and its PLAY button (or SELECT) opens a full-screen
- * preview. A (or SAVE) keeps the colours and makes Custom the theme; B (or CANCEL) puts back the
- * colours and the theme from before -- asking first when something was changed.
- * Returns 1 when the colours were saved. */
+ * preview panel shows every colour of the live theme (each text in its own colour, the three
+ * accents, a picked row, a progress bar), and its PLAY button (or SELECT) opens a full-screen
+ * preview. Sliders follow the stylus while it is held (or step with left/right).
+ * Y / UNDO and X / REDO walk back and forth through the changes; RESET puts every colour back to
+ * the defaults (asking first, and it can be undone). A (or SAVE) keeps the colours and makes
+ * Custom the theme; B (or CANCEL) puts back the colours and the theme from before -- asking
+ * first when something was changed. Returns 1 when the colours were saved. */
+#define CE_HIST 40
 static int custom_editor(void) {
     int prev = theme_current();
-    int ne = theme_elem_count();
-    u8 snap[16][3];                         /* the colours on the way in (ELEM_N is 8) */
-    for (int e = 0; e < ne && e < 16; e++) for (int c = 0; c < 3; c++) snap[e][c] = (u8)theme_custom_get(e, c);
+    int ne = theme_elem_count(); if (ne > 16) ne = 16;
+    static u8 hist[CE_HIST][16][3];         /* hist[0..hlen-1]; the colours now = hist[hpos] */
+    int hpos = 0, hlen = 1;
+    for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) hist[0][e][c] = (u8)theme_custom_get(e, c);
     theme_set(theme_custom_index());        /* activate Custom so the preview is live */
-    int elem = 0, ch = 0, redraw = 1, saved = 0;
+    int elem = 0, ch = 0, redraw = 1, saved = 0, drag = -1, stepping = 0;
     /* fixed editor chrome (deliberately NOT themed) */
     const u16 CBG = UI_RGB(14,15,20), CFG = UI_RGB(232,236,244), CMUT = UI_RGB(120,128,145),
-              CACC = UI_RGB(70,210,255), CTRK = UI_RGB(40,42,52);
+              CACC = UI_RGB(70,210,255), CTRK = UI_RGB(40,42,52), COFF = UI_RGB(70,74,88);
     const u16 chcol[3] = { UI_RGB(255,90,90), UI_RGB(90,220,110), UI_RGB(96,150,255) };
-    const int TKX = 44, TKW = 208, ROWY = 60, ROWH = 32;
-    const int PVY = ROWY + 3 * ROWH + 14;                 /* preview panel; its PLAY button: */
-    const int PBX = UI_W - 116, PBY = PVY + 4, PBW = 92, PBH = 26;
-    const int BTY = 208, BTH = 26, CNX = 12, SVX = UI_W - 12 - 96, BTW = 96;
+    const int TKX = 44, TKW = 208, ROWY = 58, ROWH = 27;
+    const int PVX = 12, PVY = ROWY + 3 * ROWH + 2, PVW = UI_W - 24, PVH = 66;   /* preview panel */
+    const int PBW = 64, PBH = 22, PBX = PVX + PVW - PBW - 8, PBY = PVY + 22;   /* its PLAY button */
+    const int BTY = 211, BTH = 26, BTW = 58, BTG = 4, BTX0 = (UI_W - 5 * BTW - 4 * BTG) / 2;
+    static const char *const blbl[5] = { "B CANCEL", "Y UNDO", "X REDO", "RESET", "A SAVE" };
+    #define CE_LOAD(i) do { for (int e_ = 0; e_ < ne; e_++) for (int c_ = 0; c_ < 3; c_++) \
+        theme_custom_set(e_, c_, hist[i][e_][c_]); } while (0)
     while (aptMainLoop()) {
         hidScanInput();
-        u32 kd = hidKeysDown(), kr = hidKeysDownRepeat();
-        int act = 0;                                      /* 1 save, -1 cancel, 2 full preview */
+        u32 kd = hidKeysDown(), kr = hidKeysDownRepeat(), kh = hidKeysHeld();
+        int act = 0;                        /* 1 save, -1 cancel, 2 full preview, 3 undo, 4 redo, 5 reset */
+        int changed_now = 0;
         if (kd & (KEY_A | KEY_START)) act = 1;
         if (kd & KEY_B) act = -1;
         if (kd & KEY_SELECT) act = 2;
+        if (kd & KEY_Y) act = 3;
+        if (kd & KEY_X) act = 4;
         if (kd & KEY_L) { elem = (elem + ne - 1) % ne; redraw = 1; }
         if (kd & KEY_R) { elem = (elem + 1) % ne;      redraw = 1; }
         if (kr & NAV_UP)   { ch = (ch + 2) % 3; redraw = 1; }
         if (kr & NAV_DOWN) { ch = (ch + 1) % 3; redraw = 1; }
-        if (kr & KEY_LEFT)  { theme_custom_set(elem, ch, theme_custom_get(elem, ch) - 3); redraw = 1; }
-        if (kr & KEY_RIGHT) { theme_custom_set(elem, ch, theme_custom_get(elem, ch) + 3); redraw = 1; }
-        if (kd & KEY_Y) { theme_custom_reset(); redraw = 1; }
+        if (kr & KEY_LEFT)  { theme_custom_set(elem, ch, theme_custom_get(elem, ch) - 3); stepping = 1; redraw = 1; }
+        if (kr & KEY_RIGHT) { theme_custom_set(elem, ch, theme_custom_get(elem, ch) + 3); stepping = 1; redraw = 1; }
+        if (stepping && !(kh & (KEY_LEFT | KEY_RIGHT))) { stepping = 0; changed_now = 1; }   /* one undo step per press */
+        touchPosition t; hidTouchRead(&t);
+        int tx = t.px, ty = t.py;
         if (kd & KEY_TOUCH) {
-            touchPosition t; hidTouchRead(&t);
-            int tx = t.px, ty = t.py;
             if (ty < 52) {                                /* element arrows */
                 if (tx < 60)       { elem = (elem + ne - 1) % ne; redraw = 1; }
                 else if (tx > 260) { elem = (elem + 1) % ne;      redraw = 1; }
             }
-            for (int c = 0; c < 3; c++) {                 /* tap a slider track to set it */
+            for (int c = 0; c < 3; c++) {                 /* touch a slider: it follows the stylus */
                 int y = ROWY + c * ROWH;
-                if (ty >= y - 4 && ty < y + 22) {
-                    int v = (tx - TKX) * 255 / TKW;
-                    ch = c; theme_custom_set(elem, c, v); redraw = 1;
-                }
+                if (ty >= y - 5 && ty < y + 21 && tx >= TKX - 16 && tx < TKX + TKW + 16) { drag = c; ch = c; redraw = 1; }
             }
             if (tx >= PBX && tx < PBX + PBW && ty >= PBY && ty < PBY + PBH) act = 2;
-            if (ty >= BTY && ty < BTY + BTH) {
-                if (tx >= CNX && tx < CNX + BTW) act = -1;
-                else if (tx >= SVX && tx < SVX + BTW) act = 1;
+            if (ty >= BTY && ty < BTY + BTH)
+                for (int i = 0; i < 5; i++) { int x = BTX0 + i * (BTW + BTG);
+                    if (tx >= x && tx < x + BTW) act = i == 0 ? -1 : i == 1 ? 3 : i == 2 ? 4 : i == 3 ? 5 : 1; }
+        }
+        if (drag >= 0) {
+            if (kh & KEY_TOUCH) {
+                int v = (tx - TKX) * 255 / TKW; if (v < 0) v = 0; if (v > 255) v = 255;
+                if (v != theme_custom_get(elem, drag)) { theme_custom_set(elem, drag, v); redraw = 1; }
+            } else { drag = -1; changed_now = 1; }
+        }
+        if (changed_now) {                    /* a finished change becomes one undo step */
+            int diff = 0;
+            for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) if (theme_custom_get(e, c) != hist[hpos][e][c]) diff = 1;
+            if (diff) {
+                if (hpos == CE_HIST - 1) { memmove(hist[0], hist[1], sizeof hist[0] * (CE_HIST - 1)); hpos--; }
+                hpos++; hlen = hpos + 1;
+                for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) hist[hpos][e][c] = (u8)theme_custom_get(e, c);
+                redraw = 1;
             }
+        }
+        if (act == 3 && drag < 0 && hpos > 0)        { hpos--; CE_LOAD(hpos); redraw = 1; }
+        if (act == 4 && drag < 0 && hpos < hlen - 1) { hpos++; CE_LOAD(hpos); redraw = 1; }
+        if (act == 5) {
+            if (prompt2d("RESET ALL?", "Put every color back to\nthe Clownsec colors?\n(UNDO brings yours back.)", "RESET", "KEEP", 1) == 0) {
+                theme_custom_reset();
+                int diff = 0;
+                for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) if (theme_custom_get(e, c) != hist[hpos][e][c]) diff = 1;
+                if (diff) {
+                    if (hpos == CE_HIST - 1) { memmove(hist[0], hist[1], sizeof hist[0] * (CE_HIST - 1)); hpos--; }
+                    hpos++; hlen = hpos + 1;
+                    for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) hist[hpos][e][c] = (u8)theme_custom_get(e, c);
+                }
+            }
+            redraw = 1;
         }
         if (act == 2) { theme_full_preview(); redraw = 1; }
         if (act == 1) { saved = 1; break; }
         if (act == -1) {
             int changed = 0;
-            for (int e = 0; e < ne && e < 16; e++) for (int c = 0; c < 3; c++)
-                if (theme_custom_get(e, c) != snap[e][c]) changed = 1;
+            for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++)
+                if (theme_custom_get(e, c) != hist[0][e][c]) changed = 1;
             /* A leaves without the changes; B goes back to editing */
             if (!changed || prompt2("LEAVE?", "Your color changes will not\nbe saved.", "LEAVE", "KEEP EDITING") == 0) break;
             redraw = 1;
@@ -5916,28 +6013,37 @@ static int custom_editor(void) {
                 char vb[8]; snprintf(vb, sizeof vb, "%d", val);
                 ui_text(TKX + TKW + 8, y, 2, CFG, vb);
             }
-            /* live preview panel (uses the actual theme); PLAY opens the full-screen preview */
-            ui_text(20, ROWY + 3 * ROWH + 2, 1, CMUT, "PREVIEW  (tap PLAY or SELECT)");
-            ui_fill_round(16, PVY, UI_W - 32, 34, 8, UI_BG2);
-            ui_frame_round(16, PVY, UI_W - 32, 34, 8, TH_LINE, 1);
-            ui_text(26, PVY + 6, 1, UI_INK, "Sample");
-            ui_fill_round(26, PVY + 20, 8, 8, 3, UI_NEON);
-            ui_fill_round(38, PVY + 20, 8, 8, 3, UI_NEONP);
-            ui_fill_round(50, PVY + 20, 8, 8, 3, UI_NEONC);
+            /* preview panel: every colour of the live theme, each text in its own colour */
+            ui_vgrad_round(PVX, PVY, PVW, PVH, 8, TH_BG1, UI_BG);
+            ui_frame_round(PVX, PVY, PVW, PVH, 8, TH_LINE, 1);
+            {   static const char *const tn[4] = { "Bright text", "Text", "Muted", "Danger" };
+                const u16 tc[4] = { UI_WHITE, UI_INK, UI_DIM, UI_RED };
+                int x = PVX + 8;
+                for (int i = 0; i < 4; i++) { ui_text(x, PVY + 6, 1, tc[i], tn[i]); x += ui_text_w(1, tn[i]) + 12; } }
+            ui_button(PVX + 8,   PVY + 22, 52, PBH, "Movie", 1, UI_NEON);    /* a picked row */
+            ui_button(PVX + 64,  PVY + 22, 52, PBH, "Show", 0, UI_NEONP);
+            ui_fill_round(PVX + 124, PVY + 27, 12, 12, 4, UI_NEON);           /* the three accents */
+            ui_fill_round(PVX + 140, PVY + 27, 12, 12, 4, UI_NEONP);
+            ui_fill_round(PVX + 156, PVY + 27, 12, 12, 4, UI_NEONC);
             ui_button(PBX, PBY, PBW, PBH, "PLAY", 1, UI_NEON);
-            /* SAVE / CANCEL in the editor's own colours, so they read on any palette */
-            ui_fill_round(CNX, BTY, BTW, BTH, 6, CTRK); ui_frame_round(CNX, BTY, BTW, BTH, 6, CMUT, 1);
-            ui_text_center(CNX + BTW / 2, BTY + 9, 1, CFG, "B CANCEL");
-            ui_fill_round(SVX, BTY, BTW, BTH, 6, CTRK); ui_frame_round(SVX, BTY, BTW, BTH, 6, CACC, 1);
-            ui_text_center(SVX + BTW / 2, BTY + 9, 1, CACC, "A SAVE");
-            ui_text_center(UI_W / 2, BTY + 2, 1, CMUT, "L/R item");
-            ui_text_center(UI_W / 2, BTY + 15, 1, CMUT, "Y reset");
+            ui_fill_round(PVX + 8, PVY + 52, PVW - 16, 6, 3, TH_TRACK);      /* a progress bar */
+            ui_fill_round(PVX + 8, PVY + 52, (PVW - 16) * 43 / 100, 6, 3, UI_NEON);
+            /* CANCEL / UNDO / REDO / RESET / SAVE in the editor's own colours */
+            for (int i = 0; i < 5; i++) {
+                int x = BTX0 + i * (BTW + BTG);
+                int off = (i == 1 && hpos == 0) || (i == 2 && hpos >= hlen - 1);
+                u16 fc = off ? COFF : i == 4 ? CACC : CFG;
+                ui_fill_round(x, BTY, BTW, BTH, 6, CTRK);
+                ui_frame_round(x, BTY, BTW, BTH, 6, i == 4 ? CACC : off ? COFF : CMUT, 1);
+                ui_text_center(x + BTW / 2, BTY + 9, 1, fc, blbl[i]);
+            }
             ui_present(); redraw = 0;
         }
         gspWaitForVBlank();
     }
+    #undef CE_LOAD
     if (saved) { theme_save(); return 1; }
-    for (int e = 0; e < ne && e < 16; e++) for (int c = 0; c < 3; c++) theme_custom_set(e, c, snap[e][c]);
+    for (int e = 0; e < ne; e++) for (int c = 0; c < 3; c++) theme_custom_set(e, c, hist[0][e][c]);
     theme_set(prev);                                      /* cancelled: the theme from before */
     return 0;
 }
@@ -6090,6 +6196,7 @@ static int defs_action(MoflexDefaults *d, int r) {
 typedef struct {
     MoflexDefaults d;
     int sel, top, redraw, hfu, hfd, hlr, tdown, tx0, ty0, ttop0, tmoved, act;
+    Fling fl;
 } DefsUI;
 static void defs_draw(const DefsUI *u) {
     ui_begin(GFX_BOTTOM);
@@ -6142,16 +6249,18 @@ static int defs_frame(void *ctx, unsigned k, unsigned kh, unsigned ku, int tx, i
         if (u->sel >= 7) { u->act = u->sel; return 2; }
         defs_step(&u->d, u->sel, 1, 1); u->redraw = 1;
     }
-    if (k & KEY_TOUCH) { u->tdown = 1; u->tx0 = tx; u->ty0 = ty; u->ttop0 = u->top; u->tmoved = 0; }
+    if (k & KEY_TOUCH) { u->tdown = 1; u->tx0 = tx; u->ty0 = ty; u->ttop0 = u->top; u->tmoved = fling_down(&u->fl, ty); }
     else if ((kh & KEY_TOUCH) && u->tdown) {   /* drag the list */
         int dy = ty - u->ty0;
         if (dy > 6 || dy < -6) u->tmoved = 1;
+        fling_drag(&u->fl, ty);
         if (u->tmoved) { int ns = u->ttop0 - dy / DEFS_RH;
             if (ns < 0) ns = 0; if (ns > DEFS_ROWS - DEFS_VIS) ns = DEFS_ROWS - DEFS_VIS;
-            if (ns != u->top) { u->top = ns; u->redraw = 1; } }
+            if (ns != u->top) { u->top = ns; KEEP_IN_VIEW(u->sel, u->top, DEFS_VIS, DEFS_ROWS); u->redraw = 1; } }
     }
     else if ((ku & KEY_TOUCH) && u->tdown) {
         u->tdown = 0;
+        fling_up(&u->fl, u->tmoved);
         int r = (u->ty0 - DEFS_Y0) / DEFS_RH;
         if (!u->tmoved && u->ty0 >= DEFS_Y0 && r < DEFS_VIS && u->top + r < DEFS_ROWS) {
             int i = u->top + r;
@@ -6161,6 +6270,7 @@ static int defs_frame(void *ctx, unsigned k, unsigned kh, unsigned ku, int tx, i
             u->redraw = 1;
         }
     }
+    if (fling_step(&u->fl, k, kh, &u->top, DEFS_ROWS - DEFS_VIS, DEFS_RH)) { KEEP_IN_VIEW(u->sel, u->top, DEFS_VIS, DEFS_ROWS); u->redraw = 1; }
     if (u->sel < u->top) { u->top = u->sel; u->redraw = 1; }
     if (u->sel >= u->top + DEFS_VIS) { u->top = u->sel - DEFS_VIS + 1; u->redraw = 1; }
     if (u->redraw) { defs_draw(u); u->redraw = 0; *drew = 1; }

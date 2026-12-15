@@ -3588,7 +3588,21 @@ static int submenu_input(u32 kd, u32 kh, touchPosition tp, int is3d, const char 
             int vis = g_srt_n < SRT_VIS ? g_srt_n : SRT_VIS;
             if (g_srt_sel < g_srt_off) g_srt_off = g_srt_sel;
             if (g_srt_sel >= g_srt_off + vis) g_srt_off = g_srt_sel - vis + 1;
-            int side, hit = (kd & KEY_TOUCH) ? submenu_hit(tp.px, tp.py, vis, &side) : -1;
+            /* touch: drag the list to scroll it; a tap (touch and let go without moving) loads a file */
+            static int tdown, tx0, ty0, toff0, tmoved;
+            int side, hit = -1;
+            if (kd & KEY_TOUCH) { tdown = 1; tx0 = tp.px; ty0 = tp.py; toff0 = g_srt_off; tmoved = 0; }
+            else if ((kh & KEY_TOUCH) && tdown) {
+                int dy = tp.py - ty0; if (dy > 6 || dy < -6) tmoved = 1;
+                if (tmoved && g_srt_n > vis) {
+                    int top, step, bh; submenu_layout(vis, &top, &step, &bh);
+                    int maxs = g_srt_n - vis, ns = toff0 - dy / step;
+                    if (ns < 0) ns = 0; if (ns > maxs) ns = maxs;
+                    if (ns != g_srt_off) { g_srt_off = ns;   /* keep the selection on screen */
+                        if (g_srt_sel < g_srt_off) g_srt_sel = g_srt_off;
+                        if (g_srt_sel > g_srt_off + vis - 1) g_srt_sel = g_srt_off + vis - 1; }
+                }
+            } else if (tdown) { tdown = 0; if (!tmoved) hit = submenu_hit(tx0, ty0, vis, &side); }
             if (hit >= 0) g_srt_sel = g_srt_off + hit;
             if ((kd & KEY_A) || hit >= 0) { if (subs_load(g_srt_paths[g_srt_sel])) g_sub_on = 1; g_submenu = 1; }
         }
