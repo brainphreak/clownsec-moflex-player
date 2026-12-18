@@ -2607,8 +2607,13 @@ static int show_collect_eps(const char *showname, const char *url) {
                 if (!strcmp(cand, url)) continue;
                 struct stat s2;
                 if (stat(cand, &s2) || !S_ISDIR(s2.st_mode)) continue;
+                /* the same show test the library uses to fold these folders into one entry: years,
+                 * (3D)/(S) tags and punctuation don't count. A bare strcasecmp kept only the first
+                 * of a season split over several zips ("... (3D) (S) - Season 1 - All Episodes -
+                 * Part 2 of 4" vs the files' show name "... (1990)"): the library hid the other
+                 * folders as the same show, then the episode list never took them back in. */
                 char nm[NAMELEN]; show_name_from_dir(cand, nm, sizeof nm);
-                if (strcasecmp(nm, showname)) continue;
+                if (strcasecmp(nm, showname) && !epmeta_same_show(nm, showname)) continue;
                 ep_collect_dir_named(cand, NULL, &n);
             }
             closedir(pd);
